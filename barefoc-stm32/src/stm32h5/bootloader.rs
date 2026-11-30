@@ -1,6 +1,6 @@
 //! STM32H5 BareBoot Katapult hands-free bootloader handoff driver.
 
-use barefoc::traits::bootloader::BootloaderHandoff;
+use barefoc_core::traits::bootloader::BootloaderHandoff;
 use crate::bootloader::{default_target, enter_bareboot};
 
 /// STM32H5 bootloader hand-off driver implementing [`BootloaderHandoff`].

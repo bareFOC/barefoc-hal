@@ -11,11 +11,11 @@
 //! can be flashed once at manufacturing time and dynamically switch interfaces at runtime driven
 //! by the ControlTable `REG_MOTORx_SENSOR_TYPE` register without recompiling or reflashing.
 
-use barefoc::common::time::Clock;
-use barefoc::sensors::hall::HallSensor;
-use barefoc::sensors::magnetic_i2c::{MagneticSensorI2C, AS5048_I2C, AS5600_I2C};
-use barefoc::sensors::magnetic_spi::{MagneticSensorSPI, AS5047_SPI, MT6701_SPI};
-use barefoc::traits::sensor::{Sensor, SensorBase};
+use barefoc_core::common::time::Clock;
+use barefoc_core::sensors::hall::HallSensor;
+use barefoc_core::sensors::magnetic_i2c::{MagneticSensorI2C, AS5048_I2C, AS5600_I2C};
+use barefoc_core::sensors::magnetic_spi::{MagneticSensorSPI, AS5047_SPI, MT6701_SPI};
+use barefoc_core::traits::sensor::{Sensor, SensorBase};
 
 use crate::clock::DwtClock;
 use crate::encoder::Stm32Encoder;
@@ -751,7 +751,7 @@ mod tests {
         sensor.update(&clock);
 
         assert_eq!(sensor.get_full_rotations(), 1);
-        let expected_total_angle = barefoc::math::_2PI + 0.2;
+        let expected_total_angle = barefoc_core::math::_2PI + 0.2;
         assert!((sensor.get_angle() - expected_total_angle).abs() < 1e-3);
     }
 
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(sensor.sensor_type(), Some(SensorType::As5600));
 
         let angle = sensor.get_sensor_angle();
-        assert!((angle - barefoc::math::_PI_2).abs() < 1e-3);
+        assert!((angle - barefoc_core::math::_PI_2).abs() < 1e-3);
     }
 
     #[test]
@@ -778,7 +778,7 @@ mod tests {
         assert_eq!(sensor.sensor_type(), Some(SensorType::As5047p));
 
         let angle = sensor.get_sensor_angle();
-        assert!((angle - barefoc::math::_PI_2).abs() < 1e-3);
+        assert!((angle - barefoc_core::math::_PI_2).abs() < 1e-3);
     }
 
     #[test]
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(sensor.sensor_type(), Some(SensorType::EncoderQei));
 
         let angle = sensor.get_sensor_angle();
-        assert!((angle - barefoc::math::_PI_2).abs() < 1e-3);
+        assert!((angle - barefoc_core::math::_PI_2).abs() < 1e-3);
     }
 
     #[test]
@@ -816,17 +816,17 @@ mod tests {
         // Switch to AS5600 I2C
         sensor.switch_variant(TestAnySensor::from_i2c_as5600(MockI2c { angle_word: 2048 }));
         assert_eq!(sensor.sensor_type(), Some(SensorType::As5600));
-        assert!((sensor.get_sensor_angle() - barefoc::math::_PI).abs() < 1e-3);
+        assert!((sensor.get_sensor_angle() - barefoc_core::math::_PI).abs() < 1e-3);
 
         // Switch to AS5047P SPI
         sensor.switch_variant(TestAnySensor::from_spi_as5047p(MockSpi { angle_word: 8192 }));
         assert_eq!(sensor.sensor_type(), Some(SensorType::As5047p));
-        assert!((sensor.get_sensor_angle() - barefoc::math::_PI).abs() < 1e-3);
+        assert!((sensor.get_sensor_angle() - barefoc_core::math::_PI).abs() < 1e-3);
 
         // Switch to Encoder QEI
         sensor.switch_variant(TestAnySensor::from_encoder(Stm32Encoder::new_mock(500, 1000)));
         assert_eq!(sensor.sensor_type(), Some(SensorType::EncoderQei));
-        assert!((sensor.get_sensor_angle() - barefoc::math::_PI).abs() < 1e-3);
+        assert!((sensor.get_sensor_angle() - barefoc_core::math::_PI).abs() < 1e-3);
 
         // Switch to Unconfigured
         sensor.switch_to_unconfigured();

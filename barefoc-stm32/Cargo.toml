@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Official STM32 hardware abstraction bridges for barefoc, ported from Arduino SimpleFOC."
 
 [dependencies]
-barefoc = { path = "../../barefoc-core", default-features = false, features = ["boot"] }
+barefoc-core = { path = "../../barefoc-core", default-features = false, features = ["boot"] }
 embedded-hal = { workspace = true }
 embedded-io = { workspace = true, optional = true }
 libm = { workspace = true }
@@ -45,7 +45,7 @@ multibus = ["dep:barefoc-multibus"]
 # TMAG5273 3D magnetic angle sensor driver and AnySensor adapter.
 tmag = ["dep:tmag-rs"]
 # BareBoot handsfree entry client (interrupt masking, mailbox cookie, reset).
-bareboot = ["barefoc/boot"]
+bareboot = ["barefoc-core/boot"]
 # Legacy Katapult compatibility alias; kept so existing apps still compile.
 katapult = ["bareboot"]
 # Clean the mailbox DCache line on Cortex-M7 before SYSRESETREQ. Default off:

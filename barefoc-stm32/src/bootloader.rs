@@ -20,7 +20,7 @@
 //!
 //! # Presence policy (doc section 4.1)
 //!
-//! [`enter_bareboot`] calls [`barefoc::boot::BootTarget::is_present`] first:
+//! [`enter_bareboot`] calls [`barefoc_core::boot::BootTarget::is_present`] first:
 //!
 //! - **present** — write the cookie to the mailbox derived from the bootloader
 //!   vector table (`mailbox_addr()`), preserving the Katapult contract;
@@ -31,7 +31,7 @@
 //!   reset when no compatible bootloader is installed should use
 //!   [`request_bootloader_checked`], which returns [`NotPresent`] instead.
 
-use barefoc::boot::{self, BootTarget, REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_START_APP};
+use barefoc_core::boot::{self, BootTarget, REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_START_APP};
 
 /// Default bootloader flash base used by the legacy Katapult compatibility API.
 ///

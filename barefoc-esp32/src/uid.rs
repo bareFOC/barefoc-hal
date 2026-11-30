@@ -2,9 +2,9 @@
 //!
 //! Provides access to the 48-bit base MAC address (eFuse) on ESP32 microcontrollers.
 
-use barefoc::traits::uid::{HardwareUid, MAX_UID_BYTES};
+use barefoc_core::traits::uid::{HardwareUid, MAX_UID_BYTES};
 #[cfg(test)]
-use barefoc::traits::uid::CANONICAL_HEX_LEN;
+use barefoc_core::traits::uid::CANONICAL_HEX_LEN;
 
 /// ESP32 hardware base MAC address unique identifier (48-bit / 6 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

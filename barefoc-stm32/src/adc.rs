@@ -1,9 +1,9 @@
 //! # adc — STM32 ADC pin abstraction
 //!
-//! Provides [`Stm32AdcPin`] satisfying the [`barefoc::traits::adc::AdcPin`] contract
+//! Provides [`Stm32AdcPin`] satisfying the [`barefoc_core::traits::adc::AdcPin`] contract
 //! for phase current, bus voltage, and analog sensor acquisition on STM32 microcontrollers.
 
-use barefoc::traits::adc::AdcPin;
+use barefoc_core::traits::adc::AdcPin;
 
 /// STM32 ADC pin wrapper implementing [`AdcPin`].
 ///

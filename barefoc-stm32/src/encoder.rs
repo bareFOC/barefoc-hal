@@ -1,13 +1,13 @@
 //! Hardware Quadrature Encoder Interface (QEI) implementation using `embassy-stm32`'s `Qei`.
 //!
-//! Provides zero-CPU-overhead hardware position tracking adhering to `barefoc::traits::Sensor`.
+//! Provides zero-CPU-overhead hardware position tracking adhering to `barefoc_core::traits::Sensor`.
 //!
 //! Upstream reference:
 //! - `source/Arduino-FOC/src/sensors/Encoder.cpp`
 //! - `source/Arduino-FOC/src/common/base_classes/Sensor.h`
 
-use barefoc::common::time::Clock;
-use barefoc::traits::sensor::{Direction, Sensor, SensorBase};
+use barefoc_core::common::time::Clock;
+use barefoc_core::traits::sensor::{Direction, Sensor, SensorBase};
 
 #[cfg(feature = "embassy-stm32")]
 use embassy_stm32::timer::qei::{Config, Direction as QeiDirection, Qei};
@@ -148,7 +148,7 @@ pub fn calc_encoder_angle(count: u32, cpr: u32) -> f32 {
     let cnt = count as f32;
     let cpr_f = cpr as f32;
     let m = cnt - libm::floorf(cnt / cpr_f) * cpr_f;
-    barefoc::math::_2PI * m / cpr_f
+    barefoc_core::math::_2PI * m / cpr_f
 }
 
 #[cfg(test)]
@@ -163,15 +163,15 @@ mod tests {
 
         // Quarter turn -> π/2
         let angle_quarter = calc_encoder_angle(1000, cpr);
-        assert!((angle_quarter - barefoc::math::_PI_2).abs() < 1e-4);
+        assert!((angle_quarter - barefoc_core::math::_PI_2).abs() < 1e-4);
 
         // Half turn -> π
         let angle_half = calc_encoder_angle(2000, cpr);
-        assert!((angle_half - barefoc::math::_PI).abs() < 1e-4);
+        assert!((angle_half - barefoc_core::math::_PI).abs() < 1e-4);
 
         // Three-quarter turn -> 3π/2
         let angle_3quarter = calc_encoder_angle(3000, cpr);
-        assert!((angle_3quarter - barefoc::math::_3PI_2).abs() < 1e-4);
+        assert!((angle_3quarter - barefoc_core::math::_3PI_2).abs() < 1e-4);
 
         // Modulo wrap at CPR -> 0.0 rad
         let angle_full = calc_encoder_angle(4000, cpr);

@@ -10,7 +10,7 @@
 //! - `source/Arduino-FOC/src/drivers/hardware_specific/esp32/esp32_driver_mcpwm.h`
 //! - `source/Arduino-FOC/src/drivers/hardware_specific/esp32/esp32_driver_mcpwm.cpp`
 
-use barefoc::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
+use barefoc_core::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
 
 /// Default MCPWM clock resolution (160 MHz timebase), matching upstream SimpleFOC `_MCPWM_FREQ`.
 pub const DEFAULT_MCPWM_TIMEBASE_HZ: u32 = 160_000_000;

@@ -8,8 +8,8 @@
 //! - `source/Arduino-FOC/src/sensors/Encoder.cpp`
 //! - `source/Arduino-FOC/src/common/base_classes/Sensor.h`
 
-use barefoc::common::time::Clock;
-use barefoc::traits::sensor::{Direction, Sensor, SensorBase};
+use barefoc_core::common::time::Clock;
+use barefoc_core::traits::sensor::{Direction, Sensor, SensorBase};
 
 /// Calculate shaft mechanical angle in `[0, 2π)` from accumulated pulse count and CPR.
 #[inline]
@@ -20,9 +20,9 @@ pub fn calc_pcnt_angle(count: i32, cpr: u32) -> f32 {
     let cnt_f = count as f32;
     let cpr_f = cpr as f32;
     let norm = cnt_f - libm::floorf(cnt_f / cpr_f) * cpr_f;
-    let angle = barefoc::math::_2PI * norm / cpr_f;
+    let angle = barefoc_core::math::_2PI * norm / cpr_f;
     if angle < 0.0 {
-        angle + barefoc::math::_2PI
+        angle + barefoc_core::math::_2PI
     } else {
         angle
     }
@@ -30,7 +30,7 @@ pub fn calc_pcnt_angle(count: i32, cpr: u32) -> f32 {
 
 /// ESP32 PCNT-backed quadrature encoder sensor.
 ///
-/// Implements `barefoc::traits::sensor::Sensor` using pulse counter hardware tracking.
+/// Implements `barefoc_core::traits::sensor::Sensor` using pulse counter hardware tracking.
 pub struct Esp32PcntSensor {
     base: SensorBase,
     cpr: u32,
@@ -118,7 +118,7 @@ impl<C: Clock> Sensor<C> for Esp32PcntSensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barefoc::common::time::Clock;
+    use barefoc_core::common::time::Clock;
 
     struct TestClock(core::sync::atomic::AtomicU32);
     impl Clock for TestClock {

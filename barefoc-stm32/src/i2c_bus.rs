@@ -1,16 +1,16 @@
 //! # i2c_bus — Runtime STM32 I2C Bus Frequency Control & Recovery
 //!
-//! Implements [`barefoc::traits::sensor::SensorBusControl`] for STM32 I2C v2
+//! Implements [`barefoc_core::traits::sensor::SensorBusControl`] for STM32 I2C v2
 //! peripherals (`STM32H5`, `STM32G4`) so applications can tune `TIMINGR`
 //! frequency or recover from stuck `BUSY`/`BERR`/`ARLO` states at runtime
 //! without tearing down the peripheral.
 
-use barefoc::traits::sensor::BusConfigError;
+use barefoc_core::traits::sensor::BusConfigError;
 #[cfg(all(
     feature = "embassy-stm32",
     any(feature = "_stm32h5", feature = "_stm32g4")
 ))]
-use barefoc::traits::sensor::SensorBusControl;
+use barefoc_core::traits::sensor::SensorBusControl;
 
 /// Computed STM32 I2C v2 `TIMINGR` register fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

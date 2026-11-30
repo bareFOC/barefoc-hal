@@ -6,7 +6,7 @@
 //! preloading, and handsfree bootloader entry via `0xF0` or CCC `RSTACT`.
 
 #[cfg(feature = "bareboot")]
-use barefoc::boot::BootTarget;
+use barefoc_core::boot::BootTarget;
 use barefoc_multibus::transport::{RegServer, TargetTransport};
 use core::ptr::{read_volatile, write_volatile};
 
@@ -525,7 +525,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize>
                     // Check CCC RSTACT defining byte 0x02 or raw 0xF0 strobe
                     #[cfg(feature = "bareboot")]
                     if let Some(_target) = self.bootloader_target {
-                        if n == 1 && barefoc::boot::trigger_i3c_byte(self.write_buf[0]) {
+                        if n == 1 && barefoc_core::boot::trigger_i3c_byte(self.write_buf[0]) {
                             crate::bootloader::clear_boot_loop_guard();
                             crate::bootloader::barefoc_failsafe_recovery();
                         }

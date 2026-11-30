@@ -1,12 +1,12 @@
 //! STM32G4 Hardware CORDIC trigonometric acceleration.
 //!
 //! Provides hardware trigonometric calculation using the STM32G4 CORDIC coprocessor,
-//! implementing [`barefoc::math::cordic::CordicTrig`].
+//! implementing [`barefoc_core::math::cordic::CordicTrig`].
 //!
 //! Upstream reference:
 //! - STM32G4 Reference Manual RM0440 (CORDIC Co-processor)
 
-use barefoc::math::cordic::{angle_to_q1_31, q1_31_to_f32, CordicTrig};
+use barefoc_core::math::cordic::{angle_to_q1_31, q1_31_to_f32, CordicTrig};
 use dsp_fixedpoint::Q32;
 use embassy_stm32::cordic::{AccessCount, Config, Cordic, Function, Instance, Precision, Scale};
 use embassy_stm32::Peri;
@@ -49,7 +49,7 @@ impl<'d, T: Instance> CordicTrig for Stm32G4Cordic<'d, T> {
             let sin_f = q1_31_to_f32(res[1].into_bits());
             (sin_f, cos_f)
         } else {
-            barefoc::math::sincos(angle_rad)
+            barefoc_core::math::sincos(angle_rad)
         }
     }
 }

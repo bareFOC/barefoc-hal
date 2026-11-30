@@ -8,7 +8,7 @@
 //! - `source/Arduino-FOC/src/drivers/hardware_specific/stm32/stm32_mcu.cpp`
 //! - `source/Arduino-FOC/src/drivers/BLDCDriver6PWM.cpp`
 
-use barefoc::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
+use barefoc_core::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
 use embassy_stm32::gpio::{AfType, OutputType, Pull};
 use embassy_stm32::pac::timer::TimAdv;
 use embassy_stm32::pac::timer::vals;

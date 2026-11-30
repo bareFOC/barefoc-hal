@@ -1,6 +1,6 @@
 //! CH32 clock and timing bridge.
 
-use barefoc::common::time::Clock;
+use barefoc_core::common::time::Clock;
 use core::cell::Cell;
 
 pub fn us_to_ms(us: u32) -> u32 {

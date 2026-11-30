@@ -7,7 +7,7 @@
 //! - `source/Arduino-FOC/src/common/time_utils.h`
 //! - `source/Arduino-FOC/src/common/time_utils.cpp`
 
-use barefoc::common::time::Clock;
+use barefoc_core::common::time::Clock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Convert microseconds to milliseconds.

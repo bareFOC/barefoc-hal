@@ -4,7 +4,7 @@
 //! that increments at the core clock frequency. It is the most accurate
 //! and lowest-overhead way to measure time on Cortex-M4/M7 devices (STM32F4/G4).
 
-use barefoc::common::time::Clock;
+use barefoc_core::common::time::Clock;
 
 /// A microsecond clock based on the Cortex-M DWT cycle counter.
 pub struct DwtClock {

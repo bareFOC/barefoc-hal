@@ -7,8 +7,8 @@
 //! Because Sectors 14 & 15 reside in Bank 2, erase and write operations can proceed
 //! while firmware executes from Bank 1 without CPU stalling.
 
-use barefoc::control_table::{error_flags, ControlTable, EEPROM_AREA_SIZE};
-use barefoc::traits::storage::ConfigStorage;
+use barefoc_core::control_table::{error_flags, ControlTable, EEPROM_AREA_SIZE};
+use barefoc_core::traits::storage::ConfigStorage;
 
 /// Magic identifier for valid flash configuration headers ("FISH" in ASCII / hex).
 pub const FLASH_MAGIC: u32 = 0x4649_5348;

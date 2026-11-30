@@ -1,12 +1,12 @@
 //! CH32 ADC bridge.
 
 #[cfg(feature = "ch32-hal")]
-use barefoc::traits::adc::AdcPin;
+use barefoc_core::traits::adc::AdcPin;
 
 #[cfg(feature = "ch32-hal")]
 use ch32_hal::adc::{Adc, AdcChannel, SampleTime};
 
-/// CH32 ADC pin implementing `barefoc::traits::adc::AdcPin`.
+/// CH32 ADC pin implementing `barefoc_core::traits::adc::AdcPin`.
 #[cfg(feature = "ch32-hal")]
 pub struct Ch32AdcPin<'d, T, C>
 where
@@ -69,7 +69,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use barefoc::traits::adc::AdcPin;
+    use barefoc_core::traits::adc::AdcPin;
 
     struct MockAdc {
         value: u16,

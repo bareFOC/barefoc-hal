@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Official CH32 (WCH RISC-V) hardware abstraction bridges for barefoc, built on ch32-hal."
 
 [dependencies]
-barefoc = { path = "../../barefoc-core", default-features = false }
+barefoc-core = { path = "../../barefoc-core", default-features = false }
 embedded-hal = { workspace = true }
 libm = { workspace = true }
 
@@ -23,7 +23,7 @@ ch32-hal = { path = "../../ref/ch32-hal", optional = true, default-features = fa
 [features]
 default = []
 # BareBoot handsfree entry (RISC-V CSR disable + PFIC reset). Default off.
-bareboot = ["barefoc/boot"]
+bareboot = ["barefoc-core/boot"]
 ch32-hal = ["dep:ch32-hal"]
 embassy-time = ["dep:embassy-time"]
 adc-v3 = []

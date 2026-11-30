@@ -2,9 +2,9 @@
 //!
 //! Provides access to the 96-bit electronic signature (ESIG) unique ID on WCH CH32 RISC-V microcontrollers.
 
-use barefoc::traits::uid::{HardwareUid, MAX_UID_BYTES};
+use barefoc_core::traits::uid::{HardwareUid, MAX_UID_BYTES};
 #[cfg(test)]
-use barefoc::traits::uid::CANONICAL_HEX_LEN;
+use barefoc_core::traits::uid::CANONICAL_HEX_LEN;
 
 /// CH32 ESIG base address in system memory.
 pub const CH32_ESIG_UID_ADDR: usize = 0x1FFF_F7E8;

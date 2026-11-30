@@ -6,7 +6,7 @@
 //! - `source/Arduino-FOC/src/current_sense/hardware_specific/esp32/esp32_adc_driver.h`
 //! - `source/Arduino-FOC/src/current_sense/hardware_specific/esp32/esp32_adc_driver.cpp`
 
-use barefoc::traits::adc::AdcPin;
+use barefoc_core::traits::adc::AdcPin;
 
 /// Default SAR ADC bit resolution (12-bit = 4096 counts, 0..4095).
 pub const DEFAULT_ADC_MAX_COUNT: u16 = 4095;
@@ -38,7 +38,7 @@ pub fn voltage_to_current(
     ((v_measured - v_offset) / amp_gain) / shunt_resistance
 }
 
-/// ESP32 ADC Pin implementing `barefoc::traits::adc::AdcPin`.
+/// ESP32 ADC Pin implementing `barefoc_core::traits::adc::AdcPin`.
 pub struct Esp32AdcPin {
     pin: u8,
     raw_value: u16,

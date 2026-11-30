@@ -2,9 +2,9 @@
 //!
 //! Provides access to the 96-bit factory electronic signature (UID) on STM32 microcontrollers.
 
-use barefoc::traits::uid::{HardwareUid, MAX_UID_BYTES};
+use barefoc_core::traits::uid::{HardwareUid, MAX_UID_BYTES};
 #[cfg(test)]
-use barefoc::traits::uid::CANONICAL_HEX_LEN;
+use barefoc_core::traits::uid::CANONICAL_HEX_LEN;
 
 /// STM32 hardware electronic signature unique identifier (96-bit / 12 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -9,7 +9,7 @@
 //! Upstream reference:
 //! - `source/Arduino-FOC/src/drivers/hardware_specific/esp32/esp32_ledc_mcu.cpp`
 
-use barefoc::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
+use barefoc_core::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
 
 /// Default LEDC PWM frequency (25 kHz), matching upstream `_PWM_FREQUENCY`.
 pub const DEFAULT_LEDC_PWM_FREQUENCY_HZ: u32 = 25_000;

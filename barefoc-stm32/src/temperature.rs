@@ -25,8 +25,8 @@
 //! The raw ADC sample and calibration words must share the same converter
 //! resolution (12-bit on most STM32 families).
 
-use barefoc::traits::adc::AdcPin;
-use barefoc::traits::temperature::TemperatureSensor;
+use barefoc_core::traits::adc::AdcPin;
+use barefoc_core::traits::temperature::TemperatureSensor;
 
 /// Temperature at the factory `TS_CAL1` calibration point (deg C).
 pub const TS_CAL1_TEMPERATURE_C: f32 = 30.0;

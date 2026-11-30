@@ -1,6 +1,6 @@
 //! CH32 complementary 6-PWM BLDC driver.
 
-use barefoc::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
+use barefoc_core::traits::driver::{BLDCDriver, DriverType, FOCDriver, FocDriverParams, PhaseState};
 use ch32_hal::time::Hertz;
 use ch32_hal::timer::complementary_pwm::{ComplementaryPwm, ComplementaryPwmPin};
 use ch32_hal::timer::simple_pwm::PwmPin;
