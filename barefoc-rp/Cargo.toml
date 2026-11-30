@@ -11,6 +11,19 @@ description = "Official Raspberry Pi RP2040 / RP2350 hardware abstraction bridge
 barefoc-core = { path = "../../barefoc-core", default-features = false }
 embedded-hal = { workspace = true }
 libm = { workspace = true }
+cortex-m = "0.7"
+defmt = { workspace = true, optional = true }
+embassy-time = { version = "0.5", optional = true }
+embassy-rp = { version = "0.10", default-features = false, optional = true }
 
 [features]
 default = []
+embassy-rp = ["dep:embassy-rp"]
+embassy-time = ["dep:embassy-time"]
+rp2350 = ["embassy-rp", "embassy-rp/rp235xa", "embassy-time"]
+rp2040 = ["embassy-rp", "embassy-rp/rp2040", "embassy-time"]
+bareboot = ["barefoc-core/boot"]
+defmt = ["dep:defmt"]
+
+[lints.rust]
+unsafe_code = "allow"

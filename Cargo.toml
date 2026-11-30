@@ -5,6 +5,7 @@ members = [
     "barefoc-esp32",
     "barefoc-ch32",
     "barefoc-rp",
+    "barefoc-py32",
 ]
 
 [workspace.package]

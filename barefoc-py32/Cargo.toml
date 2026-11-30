@@ -1,0 +1,27 @@
+[package]
+name = "barefoc-py32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Official Puya PY32 (PY32F072 / PY32F403) hardware abstraction bridges for barefoc."
+
+[dependencies]
+barefoc-core = { path = "../../barefoc-core", default-features = false }
+embedded-hal = { workspace = true }
+libm = { workspace = true }
+cortex-m = "0.7"
+embassy-time = { version = "0.5", optional = true }
+defmt = { workspace = true, optional = true }
+
+[features]
+default = []
+py32f072 = []
+py32f403 = []
+bareboot = ["barefoc-core/boot"]
+embassy-time = ["dep:embassy-time"]
+defmt = ["dep:defmt"]
+
+[lints.rust]
+unsafe_code = "allow"
