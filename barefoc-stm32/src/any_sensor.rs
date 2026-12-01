@@ -77,48 +77,7 @@ impl<C: Clock> Sensor<C> for DummySensor {
     }
 }
 
-/// Numerical sensor type IDs matching `ControlTable`'s `REG_MOTORx_SENSOR_TYPE` register.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SensorType {
-    /// 0: Board default / onboard sensor selected by target BSP
-    DefaultOnboard = 0,
-    /// 1: AS5600 12-bit I2C sensor (default addr 0x36)
-    As5600 = 1,
-    /// 2: AS5048B 14-bit I2C sensor (default addr 0x40)
-    As5048b = 2,
-    /// 3: MT6701 14-bit SSI/SPI sensor
-    Mt6701 = 3,
-    /// 4: AS5047P or MA730 14-bit SPI sensor
-    As5047p = 4,
-    /// 5: Quadrature Encoder Interface via hardware timer
-    EncoderQei = 5,
-    /// 6: 3-phase Hall effect sensors
-    Hall = 6,
-    /// 7: Virtual dummy sensor for open-loop diagnostics
-    Virtual = 7,
-    /// 8: TMAG5273 3D magnetic angle sensor via I2C
-    Tmag5273 = 8,
-}
-
-impl TryFrom<u8> for SensorType {
-    type Error = u8;
-
-    fn try_from(val: u8) -> Result<Self, Self::Error> {
-        match val {
-            0 => Ok(Self::DefaultOnboard),
-            1 => Ok(Self::As5600),
-            2 => Ok(Self::As5048b),
-            3 => Ok(Self::Mt6701),
-            4 => Ok(Self::As5047p),
-            5 => Ok(Self::EncoderQei),
-            6 => Ok(Self::Hall),
-            7 => Ok(Self::Virtual),
-            8 => Ok(Self::Tmag5273),
-            other => Err(other),
-        }
-    }
-}
+pub use barefoc_core::control_table::SensorType;
 
 /// Error returned when constructing an `AnySensor` from a `ControlTable` sensor type ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,7 +429,7 @@ impl<
                 } else if s.conf == AS5048_I2C {
                     Some(SensorType::As5048b)
                 } else {
-                    Some(SensorType::DefaultOnboard)
+                    Some(SensorType::None)
                 }
             }
             Self::Spi(s) => {
@@ -479,10 +438,10 @@ impl<
                 } else if s.conf == AS5047_SPI {
                     Some(SensorType::As5047p)
                 } else {
-                    Some(SensorType::DefaultOnboard)
+                    Some(SensorType::None)
                 }
             }
-            Self::Encoder(_) => Some(SensorType::EncoderQei),
+            Self::Encoder(_) => Some(SensorType::Qei),
             Self::Hall(_) => Some(SensorType::Hall),
             Self::Virtual(_) => Some(SensorType::Virtual),
             Self::Unconfigured(_) => None,
@@ -548,8 +507,8 @@ impl<
         encoder: Option<Stm32Encoder<'static, QEI>>,
         hall: Option<HallSensor<C>>,
     ) -> Result<Self, AnySensorBuildError> {
-        match sensor_type {
-            0 => {
+        match SensorType::try_from(sensor_type) {
+            Ok(SensorType::None) => {
                 if let Some(i) = i2c {
                     Ok(Self::from_i2c_as5600(i))
                 } else if let Some(s) = spi {
@@ -562,37 +521,37 @@ impl<
                     Ok(Self::unconfigured())
                 }
             }
-            1 => {
-                let i = i2c.ok_or(AnySensorBuildError::MissingI2cPeripheral)?;
-                Ok(Self::from_i2c_as5600(i))
-            }
-            2 => {
-                let i = i2c.ok_or(AnySensorBuildError::MissingI2cPeripheral)?;
-                Ok(Self::from_i2c_as5048b(i))
-            }
-            3 => {
-                let s = spi.ok_or(AnySensorBuildError::MissingSpiPeripheral)?;
-                Ok(Self::from_spi_mt6701(s))
-            }
-            4 => {
-                let s = spi.ok_or(AnySensorBuildError::MissingSpiPeripheral)?;
-                Ok(Self::from_spi_as5047p(s))
-            }
-            5 => {
-                let e = encoder.ok_or(AnySensorBuildError::MissingEncoderPeripheral)?;
-                Ok(Self::from_encoder(e))
-            }
-            6 => {
-                let h = hall.ok_or(AnySensorBuildError::MissingHallPeripheral)?;
-                Ok(Self::from_hall(h))
-            }
-            7 => Ok(Self::new_virtual()),
+            Ok(SensorType::Virtual) => Ok(Self::new_virtual()),
             #[cfg(feature = "tmag")]
-            8 => {
+            Ok(SensorType::Tmag5273) => {
                 let i = i2c.ok_or(AnySensorBuildError::MissingI2cPeripheral)?;
                 Ok(Self::from_i2c_tmag5273(i))
             }
-            other => Err(AnySensorBuildError::InvalidSensorType(other)),
+            Ok(SensorType::As5600) => {
+                let i = i2c.ok_or(AnySensorBuildError::MissingI2cPeripheral)?;
+                Ok(Self::from_i2c_as5600(i))
+            }
+            Ok(SensorType::As5048b) => {
+                let i = i2c.ok_or(AnySensorBuildError::MissingI2cPeripheral)?;
+                Ok(Self::from_i2c_as5048b(i))
+            }
+            Ok(SensorType::Mt6701) => {
+                let s = spi.ok_or(AnySensorBuildError::MissingSpiPeripheral)?;
+                Ok(Self::from_spi_mt6701(s))
+            }
+            Ok(SensorType::As5047p | SensorType::Ma730) => {
+                let s = spi.ok_or(AnySensorBuildError::MissingSpiPeripheral)?;
+                Ok(Self::from_spi_as5047p(s))
+            }
+            Ok(SensorType::Qei) => {
+                let e = encoder.ok_or(AnySensorBuildError::MissingEncoderPeripheral)?;
+                Ok(Self::from_encoder(e))
+            }
+            Ok(SensorType::Hall) => {
+                let h = hall.ok_or(AnySensorBuildError::MissingHallPeripheral)?;
+                Ok(Self::from_hall(h))
+            }
+            _ => Err(AnySensorBuildError::InvalidSensorType(sensor_type)),
         }
     }
 }
@@ -788,7 +747,7 @@ mod tests {
         let sensor = TestAnySensor::from_encoder(encoder);
 
         assert!(sensor.is_configured());
-        assert_eq!(sensor.sensor_type(), Some(SensorType::EncoderQei));
+        assert_eq!(sensor.sensor_type(), Some(SensorType::Qei));
 
         let angle = sensor.get_sensor_angle();
         assert!((angle - barefoc_core::math::_PI_2).abs() < 1e-3);
@@ -825,7 +784,7 @@ mod tests {
 
         // Switch to Encoder QEI
         sensor.switch_variant(TestAnySensor::from_encoder(Stm32Encoder::new_mock(500, 1000)));
-        assert_eq!(sensor.sensor_type(), Some(SensorType::EncoderQei));
+        assert_eq!(sensor.sensor_type(), Some(SensorType::Qei));
         assert!((sensor.get_sensor_angle() - barefoc_core::math::_PI).abs() < 1e-3);
 
         // Switch to Unconfigured
@@ -845,45 +804,45 @@ mod tests {
         let encoder = Stm32Encoder::new_mock(250, 1000);
         let hall = HallSensor::new(1, 2, 3, 1);
 
-        // Test 1: AS5600
-        let s1 = TestAnySensor::build_from_type(1, Some(i2c), None, None, None).unwrap();
-        assert_eq!(s1.sensor_type(), Some(SensorType::As5600));
+        // Test 3: AS5600
+        let s_as5600 = TestAnySensor::build_from_type(SensorType::As5600 as u8, Some(i2c), None, None, None).unwrap();
+        assert_eq!(s_as5600.sensor_type(), Some(SensorType::As5600));
 
-        // Test 3: MT6701
-        let s3 = TestAnySensor::build_from_type(3, None, Some(spi), None, None).unwrap();
-        assert_eq!(s3.sensor_type(), Some(SensorType::Mt6701));
+        // Test 5: MT6701
+        let s_mt6701 = TestAnySensor::build_from_type(SensorType::Mt6701 as u8, None, Some(spi), None, None).unwrap();
+        assert_eq!(s_mt6701.sensor_type(), Some(SensorType::Mt6701));
 
-        // Test 5: Encoder QEI
-        let s5 = TestAnySensor::build_from_type(5, None, None, Some(encoder), None).unwrap();
-        assert_eq!(s5.sensor_type(), Some(SensorType::EncoderQei));
+        // Test 10: Encoder QEI
+        let s_qei = TestAnySensor::build_from_type(SensorType::Qei as u8, None, None, Some(encoder), None).unwrap();
+        assert_eq!(s_qei.sensor_type(), Some(SensorType::Qei));
 
-        // Test 6: Hall
-        let s6 = TestAnySensor::build_from_type(6, None, None, None, Some(hall)).unwrap();
-        assert_eq!(s6.sensor_type(), Some(SensorType::Hall));
+        // Test 11: Hall
+        let s_hall = TestAnySensor::build_from_type(SensorType::Hall as u8, None, None, None, Some(hall)).unwrap();
+        assert_eq!(s_hall.sensor_type(), Some(SensorType::Hall));
 
-        // Test 7: Virtual
-        let s7 = TestAnySensor::build_from_type(7, None, None, None, None).unwrap();
-        assert_eq!(s7.sensor_type(), Some(SensorType::Virtual));
+        // Test 1: Virtual
+        let s_virt = TestAnySensor::build_from_type(SensorType::Virtual as u8, None, None, None, None).unwrap();
+        assert_eq!(s_virt.sensor_type(), Some(SensorType::Virtual));
 
-        // Test 8: TMAG5273
+        // Test 2: TMAG5273
         #[cfg(feature = "tmag")]
         {
-            let s8 = TestAnySensor::build_from_type(8, Some(i2c), None, None, None).unwrap();
-            assert_eq!(s8.sensor_type(), Some(SensorType::Tmag5273));
+            let s_tmag = TestAnySensor::build_from_type(SensorType::Tmag5273 as u8, Some(i2c), None, None, None).unwrap();
+            assert_eq!(s_tmag.sensor_type(), Some(SensorType::Tmag5273));
         }
 
         // Missing peripheral errors
-        let err1 = TestAnySensor::build_from_type(1, None, None, None, None);
-        assert_eq!(err1.err(), Some(AnySensorBuildError::MissingI2cPeripheral));
+        let err_as5600 = TestAnySensor::build_from_type(SensorType::As5600 as u8, None, None, None, None);
+        assert_eq!(err_as5600.err(), Some(AnySensorBuildError::MissingI2cPeripheral));
 
-        let err3 = TestAnySensor::build_from_type(3, None, None, None, None);
-        assert_eq!(err3.err(), Some(AnySensorBuildError::MissingSpiPeripheral));
+        let err_mt6701 = TestAnySensor::build_from_type(SensorType::Mt6701 as u8, None, None, None, None);
+        assert_eq!(err_mt6701.err(), Some(AnySensorBuildError::MissingSpiPeripheral));
 
-        let err5 = TestAnySensor::build_from_type(5, None, None, None, None);
-        assert_eq!(err5.err(), Some(AnySensorBuildError::MissingEncoderPeripheral));
+        let err_qei = TestAnySensor::build_from_type(SensorType::Qei as u8, None, None, None, None);
+        assert_eq!(err_qei.err(), Some(AnySensorBuildError::MissingEncoderPeripheral));
 
-        let err6 = TestAnySensor::build_from_type(6, None, None, None, None);
-        assert_eq!(err6.err(), Some(AnySensorBuildError::MissingHallPeripheral));
+        let err_hall = TestAnySensor::build_from_type(SensorType::Hall as u8, None, None, None, None);
+        assert_eq!(err_hall.err(), Some(AnySensorBuildError::MissingHallPeripheral));
 
         // Invalid sensor type
         let err99 = TestAnySensor::build_from_type(99, None, None, None, None);
