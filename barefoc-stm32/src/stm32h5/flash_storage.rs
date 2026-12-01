@@ -13,9 +13,9 @@ use barefoc_core::traits::storage::ConfigStorage;
 /// Magic identifier for valid flash configuration headers ("FISH" in ASCII / hex).
 pub const FLASH_MAGIC: u32 = 0x4649_5348;
 
-/// Configuration schema version (v3: ControlTable + `KinematicsFlashConfig` with a
-/// clean `coupling_mask` / `sensor_map` layout and no legacy topology byte).
-pub const FLASH_SCHEMA_VERSION: u16 = 3;
+/// Configuration schema version (v4: adds 2-DOF polar `BoundaryLut2D<16>`, `HomingMode`,
+/// `m_zero`, and `corner_stop`).
+pub const FLASH_SCHEMA_VERSION: u16 = 4;
 
 /// Byte offset of Bank 2 Sector 14 relative to `FLASH_BASE` (`0x0800_0000`).
 pub const SECTOR_14_OFFSET: u32 = 0x0001_C000;
@@ -33,7 +33,7 @@ pub const HEADER_SIZE: usize = 32;
 pub const MAX_FLASH_LUT_POINTS: usize = 16;
 
 /// Size of the serialized kinematics configuration area in bytes (multiple of 16 bytes).
-pub const KINEMATICS_AREA_SIZE: usize = 192;
+pub const KINEMATICS_AREA_SIZE: usize = 288;
 
 /// Combined payload size (ControlTable EEPROM + `KinematicsFlashConfig`).
 pub const PAYLOAD_V2_SIZE: usize = EEPROM_AREA_SIZE + KINEMATICS_AREA_SIZE;
@@ -63,6 +63,14 @@ pub struct KinematicsFlashConfig {
     pub lut_table: [f32; MAX_FLASH_LUT_POINTS],
     pub outer_pid_alpha: [f32; 5],
     pub outer_pid_beta: [f32; 5],
+    pub boundary_enabled: bool,
+    pub homing_mode: u8,
+    pub boundary_center: [f32; 2],
+    pub boundary_margin: f32,
+    pub boundary_r_max: [f32; MAX_FLASH_LUT_POINTS],
+    pub m_zero: [f32; 2],
+    pub corner_phi: f32,
+    pub corner_stop: [f32; 2],
 }
 
 impl Default for KinematicsFlashConfig {
@@ -93,9 +101,17 @@ impl KinematicsFlashConfig {
             lut_table: [0.0; MAX_FLASH_LUT_POINTS],
             outer_pid_alpha: [20.0, 0.0, 0.0, 50.0, 0.0],
             outer_pid_beta: [20.0, 0.0, 0.0, 50.0, 0.0],
+            boundary_enabled: false,
+            homing_mode: 0,
+            boundary_center: [0.0, 0.0],
+            boundary_margin: 0.02,
+            boundary_r_max: [0.0; MAX_FLASH_LUT_POINTS],
+            m_zero: [0.0, 0.0],
+            corner_phi: 0.0,
+            corner_stop: [0.0, 0.0],
         }
     }
-    /// Serialize kinematics configuration to 192 little-endian bytes.
+    /// Serialize kinematics configuration to 288 little-endian bytes.
     pub fn to_bytes(&self) -> [u8; KINEMATICS_AREA_SIZE] {
         let mut buf = [0u8; KINEMATICS_AREA_SIZE];
         buf[0] = self.coupling_mask;
@@ -127,10 +143,23 @@ impl KinematicsFlashConfig {
         for (i, &v) in self.outer_pid_beta.iter().enumerate() {
             buf[160 + i * 4..164 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
+        buf[180] = if self.boundary_enabled { 1 } else { 0 };
+        buf[181] = self.homing_mode;
+        buf[184..188].copy_from_slice(&self.boundary_center[0].to_le_bytes());
+        buf[188..192].copy_from_slice(&self.boundary_center[1].to_le_bytes());
+        buf[192..196].copy_from_slice(&self.boundary_margin.to_le_bytes());
+        for (i, &v) in self.boundary_r_max.iter().enumerate() {
+            buf[196 + i * 4..200 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf[260..264].copy_from_slice(&self.m_zero[0].to_le_bytes());
+        buf[264..268].copy_from_slice(&self.m_zero[1].to_le_bytes());
+        buf[268..272].copy_from_slice(&self.corner_phi.to_le_bytes());
+        buf[272..276].copy_from_slice(&self.corner_stop[0].to_le_bytes());
+        buf[276..280].copy_from_slice(&self.corner_stop[1].to_le_bytes());
         buf
     }
 
-    /// Deserialize kinematics configuration from a 192-byte slice.
+    /// Deserialize kinematics configuration from a 288-byte slice.
     pub fn from_bytes(buf: &[u8]) -> Option<Self> {
         if buf.len() < KINEMATICS_AREA_SIZE {
             return None;
@@ -158,6 +187,10 @@ impl KinematicsFlashConfig {
         for i in 0..5 {
             outer_pid_beta[i] = read_f32(160 + i * 4);
         }
+        let mut boundary_r_max = [0.0f32; MAX_FLASH_LUT_POINTS];
+        for i in 0..MAX_FLASH_LUT_POINTS {
+            boundary_r_max[i] = read_f32(196 + i * 4);
+        }
         Some(Self {
             coupling_mask: buf[0],
             sensor_map: [buf[1], buf[2], buf[3], buf[4]],
@@ -178,6 +211,14 @@ impl KinematicsFlashConfig {
             lut_table,
             outer_pid_alpha,
             outer_pid_beta,
+            boundary_enabled: buf[180] != 0,
+            homing_mode: buf[181],
+            boundary_center: [read_f32(184), read_f32(188)],
+            boundary_margin: read_f32(192),
+            boundary_r_max,
+            m_zero: [read_f32(260), read_f32(264)],
+            corner_phi: read_f32(268),
+            corner_stop: [read_f32(272), read_f32(276)],
         })
     }
 }
@@ -600,8 +641,8 @@ mod tests {
     }
 
     #[test]
-    fn test_v3_kinematics_crc32_round_trip() {
-        assert_eq!(FLASH_SCHEMA_VERSION, 3);
+    fn test_v4_kinematics_crc32_round_trip() {
+        assert_eq!(FLASH_SCHEMA_VERSION, 4);
         let mock = MockFlashBackend::<0x20000>::new();
         let mut storage = H5FlashStorage::new(mock);
         let mut table = ControlTable::new();
@@ -623,6 +664,14 @@ mod tests {
         kin.lut_table[0..4].copy_from_slice(&[-0.5, -0.1, 0.1, 0.5]);
         kin.outer_pid_alpha = [18.0, 0.5, 0.02, 40.0, 100.0];
         kin.outer_pid_beta = [16.0, 0.2, 0.01, 35.0, 80.0];
+        kin.boundary_enabled = true;
+        kin.homing_mode = 1;
+        kin.boundary_center = [0.1, -0.1];
+        kin.boundary_margin = 0.03;
+        kin.boundary_r_max = [0.7; MAX_FLASH_LUT_POINTS];
+        kin.m_zero = [0.25, -0.25];
+        kin.corner_phi = 0.785;
+        kin.corner_stop = [0.5, 0.5];
 
         storage.save_config_v2(&table, &kin).unwrap();
 
