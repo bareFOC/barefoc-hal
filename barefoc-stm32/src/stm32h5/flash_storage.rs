@@ -13,8 +13,9 @@ use barefoc_core::traits::storage::ConfigStorage;
 /// Magic identifier for valid flash configuration headers ("FISH" in ASCII / hex).
 pub const FLASH_MAGIC: u32 = 0x4649_5348;
 
-/// Configuration schema version (v2: ControlTable + KinematicsFlashConfig).
-pub const FLASH_SCHEMA_VERSION: u16 = 2;
+/// Configuration schema version (v3: ControlTable + `KinematicsFlashConfig` with a
+/// clean `coupling_mask` / `sensor_map` layout and no legacy topology byte).
+pub const FLASH_SCHEMA_VERSION: u16 = 3;
 
 /// Byte offset of Bank 2 Sector 14 relative to `FLASH_BASE` (`0x0800_0000`).
 pub const SECTOR_14_OFFSET: u32 = 0x0001_C000;
@@ -34,16 +35,16 @@ pub const MAX_FLASH_LUT_POINTS: usize = 16;
 /// Size of the serialized kinematics configuration area in bytes (multiple of 16 bytes).
 pub const KINEMATICS_AREA_SIZE: usize = 192;
 
-/// Combined v2 payload size (ControlTable EEPROM + KinematicsFlashConfig).
+/// Combined payload size (ControlTable EEPROM + `KinematicsFlashConfig`).
 pub const PAYLOAD_V2_SIZE: usize = EEPROM_AREA_SIZE + KINEMATICS_AREA_SIZE;
 
-/// Total stored record size (32-byte header + 288-byte v2 payload = 320 bytes).
+/// Total stored record size (32-byte header + 288-byte payload = 320 bytes).
 pub const RECORD_SIZE: usize = HEADER_SIZE + PAYLOAD_V2_SIZE;
 
-/// Flash-persisted runtime kinematics configuration (`TopologyConfig` + `DynamicTransmission` + outer PIDs).
+/// Flash-persisted runtime kinematics configuration (`coupling_mask`, `sensor_map`,
+/// `DynamicTransmission` and outer PIDs).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KinematicsFlashConfig {
-    pub topology_mode: u8,
     pub coupling_mask: u8,
     pub sensor_map: [u8; 4],
     pub transmission_type: u8,
@@ -74,7 +75,6 @@ impl KinematicsFlashConfig {
     /// Const-evaluable factory default kinematics configuration.
     pub const fn default_const() -> Self {
         Self {
-            topology_mode: 0, // Four1Dof
             coupling_mask: 0x00,
             sensor_map: [0, 1, 2, 3],
             transmission_type: 0, // LinearGear
@@ -98,9 +98,9 @@ impl KinematicsFlashConfig {
     /// Serialize kinematics configuration to 192 little-endian bytes.
     pub fn to_bytes(&self) -> [u8; KINEMATICS_AREA_SIZE] {
         let mut buf = [0u8; KINEMATICS_AREA_SIZE];
-        buf[0] = self.topology_mode;
-        buf[1] = self.coupling_mask;
-        buf[2..6].copy_from_slice(&self.sensor_map);
+        buf[0] = self.coupling_mask;
+        buf[1..5].copy_from_slice(&self.sensor_map);
+        // buf[5] is intentionally reserved (zero) to keep later offsets stable.
         buf[6] = self.transmission_type;
         buf[7] = self.outer_downsample;
         buf[8..12].copy_from_slice(&self.gear_ratio.to_le_bytes());
@@ -159,9 +159,9 @@ impl KinematicsFlashConfig {
             outer_pid_beta[i] = read_f32(160 + i * 4);
         }
         Some(Self {
-            topology_mode: buf[0],
-            coupling_mask: buf[1],
-            sensor_map: [buf[2], buf[3], buf[4], buf[5]],
+            coupling_mask: buf[0],
+            sensor_map: [buf[1], buf[2], buf[3], buf[4]],
+            // buf[5] is reserved; every later offset is unchanged from v2.
             transmission_type: buf[6],
             outer_downsample: buf[7],
             gear_ratio: read_f32(8),
@@ -322,7 +322,7 @@ impl<B: FlashBackend> H5FlashStorage<B> {
         }
     }
 
-    /// Read and validate a v2 slot record.
+    /// Read and validate a schema-v3 slot record.
     fn inspect_slot(&mut self, slot: u8, payload_out: &mut [u8; PAYLOAD_V2_SIZE]) -> Option<u32> {
         let offset = Self::slot_offset(slot);
         let mut record = [0u8; RECORD_SIZE];
@@ -600,14 +600,14 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_kinematics_crc32_round_trip() {
+    fn test_v3_kinematics_crc32_round_trip() {
+        assert_eq!(FLASH_SCHEMA_VERSION, 3);
         let mock = MockFlashBackend::<0x20000>::new();
         let mut storage = H5FlashStorage::new(mock);
         let mut table = ControlTable::new();
         table.set_node_id(0x45);
 
         let mut kin = KinematicsFlashConfig::default();
-        kin.topology_mode = 1; // Two2Dof
         kin.coupling_mask = 0x03;
         kin.sensor_map = [2, 3, 0, 1];
         kin.transmission_type = 1; // CoupledDifferential
@@ -639,5 +639,20 @@ mod tests {
             reboot_table.hardware_error_status() & error_flags::FLASH_CORRUPT,
             0
         );
+    }
+
+    #[test]
+    fn test_v3_kinematics_byte_layout() {
+        let mut kin = KinematicsFlashConfig::default();
+        kin.coupling_mask = 0x05;
+        kin.sensor_map = [3, 2, 1, 0];
+        kin.transmission_type = 2;
+
+        let bytes = kin.to_bytes();
+        assert_eq!(bytes[0], 0x05, "coupling_mask lives at buf[0]");
+        assert_eq!(&bytes[1..5], &[3, 2, 1, 0], "sensor_map lives at buf[1..5]");
+        assert_eq!(bytes[5], 0, "buf[5] is reserved");
+        assert_eq!(bytes[6], 2, "later offsets are unchanged");
+        assert_eq!(KinematicsFlashConfig::from_bytes(&bytes), Some(kin));
     }
 }
