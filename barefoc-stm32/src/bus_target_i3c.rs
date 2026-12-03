@@ -65,12 +65,13 @@ const EVR_RXFNEF: u32 = 1 << 5;
 const EVR_FCF: u32 = 1 << 9;
 const EVR_RXTGTENDF: u32 = 1 << 10;
 const EVR_ERRF: u32 = 1 << 11;
+const EVR_WKPF: u32 = 1 << 21;
 const EVR_DAUPDF: u32 = 1 << 24;
 const EVR_RSTF: u32 = 1 << 27;
 
 /// Interrupt bits enabled on `I3C2_IER` to wake an async I3C target task without polling delay.
 pub const I3C2_EVENT_IRQ_MASK: u32 =
-    EVR_RXFNEF | EVR_FCF | EVR_RXTGTENDF | EVR_ERRF | EVR_DAUPDF | EVR_RSTF;
+    EVR_RXFNEF | EVR_FCF | EVR_RXTGTENDF | EVR_ERRF | EVR_WKPF | EVR_DAUPDF | EVR_RSTF;
 
 /// Compute the `I3C2_IER` interrupt mask for the current TX FIFO state.
 ///
@@ -97,11 +98,17 @@ const RSTACT_DEF_TGT_RESET: u8 = 0x02;
 
 /// Compute the STM32 `I3C2_EPIDR` register value from the 96-bit hardware UID.
 ///
-/// Uses the MIPI Manufacturer ID (`0x0114 << 17`) and the full 16-bit XOR mix
-/// `(uid0 ^ uid1 ^ uid2) & 0xFFFF`, matching `bareBoot` (`targets/stm32h503-i3c`).
+/// On STM32H503, only `I3C2_EPIDR[15:12]` (`InstanceID[3:0]`, 4 bits) is writable;
+/// bits `[31:17]` (`0x0104`) and `[11:0]` (`0`) are read-only in hardware. We fold
+/// all 32 bits of `uid0 ^ uid1 ^ uid2` into `[15:12]` so boards from the same wafer
+/// lot with matching upper nibbles still get distinct hardware PIDs, matching `bareBoot`.
 #[inline]
 pub(crate) fn compute_epidr(uid0: u32, uid1: u32, uid2: u32) -> u32 {
-    (0x0114 << 17) | ((uid0 ^ uid1 ^ uid2) & 0xFFFF)
+    let mix = uid0 ^ uid1 ^ uid2;
+    let fold = mix ^ (mix >> 16);
+    let fold = fold ^ (fold >> 8);
+    let nibble = (fold ^ (fold >> 4)) & 0x0F;
+    (0x0104 << 17) | (nibble << 12)
 }
 
 /// Pure predicate checking whether an I3C `EVR_RSTF` event should trigger
@@ -184,9 +191,12 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize>
     Stm32I3cTarget<'d, C, CAP, MAX_ENTRIES>
 {
     /// Bind `I3C2` (`PB3` = SCL, `PB4` = SDA, AF3) as an I3C target with
-    /// initial dynamic/static address `addr7` and register server `server`.
+    /// initial dynamic/static address `addr7` (`0` = unassigned `DAVAL = 0` for
+    /// `ENTDAA` / hot-plug discovery) and register server `server`.
     pub fn new(addr7: u8, server: RegServer<C, CAP, MAX_ENTRIES>) -> Result<Self, Error> {
-        validate_address(addr7)?;
+        if addr7 != 0 {
+            validate_address(addr7)?;
+        }
         Self::init_i3c2(addr7);
         let mut target = Self {
             _marker: core::marker::PhantomData,
@@ -235,7 +245,12 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize>
             write_volatile(I3C2_BCR, 0x06);
             write_volatile(I3C2_DCR, 0x63);
             write_volatile(I3C2_EPIDR, compute_epidr(uid0, uid1, uid2));
-            write_volatile(I3C2_DEVR0, ((addr7 as u32 & 0x7F) << 1) | 1);
+            if addr7 == 0 {
+                // Leave DAVAL = 0 so this target joins via ENTDAA (cold boot / brownout hot-plug).
+                write_volatile(I3C2_DEVR0, 0);
+            } else {
+                write_volatile(I3C2_DEVR0, ((addr7 as u32 & 0x7F) << 1) | 1);
+            }
             write_volatile(I3C2_MAXRLR, 128);
             write_volatile(I3C2_MAXWLR, 128);
             write_volatile(I3C2_TIMINGR0, 0x1818_0303);
@@ -327,6 +342,23 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize>
             return (true, self.is_sda_low());
         }
         (false, false)
+    }
+
+    /// Toggle `I3C2_CFGR.EN` (`0 -> 1`), flush FIFOs, clear error/wakeup flags, and
+    /// re-preload the TX buffer while preserving `I3C2_DEVR0` dynamic address assignment.
+    pub fn soft_recover_preserve_addr(&mut self) {
+        // SAFETY: `I3C2` is initialized and clocked; toggling `CFGR.EN` resets only the
+        // target FSM while keeping `I3C2_DEVR0` intact.
+        unsafe {
+            let _ = read_volatile(I3C2_SER);
+            write_volatile(I3C2_CEVR, EVR_ERRF | EVR_FCF | EVR_RXTGTENDF | EVR_WKPF);
+            let cfgr = read_volatile(I3C2_CFGR);
+            write_volatile(I3C2_CFGR, (cfgr & !1) | CFGR_RXFLUSH | CFGR_TXFLUSH);
+            write_volatile(I3C2_CFGR, cfgr | 1);
+        }
+        self.write_len = 0;
+        self.preload_read();
+        self.unmask_irqs();
     }
 
     /// Return `true` if any enabled I3C2 event/error flag is pending in hardware.
@@ -451,25 +483,31 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize>
                 let _ = devr0;
             }
 
+            let rmr = read_volatile(I3C2_RMR);
+            let rcode = ((rmr >> 8) & 0xFF) as u8;
+
             if evr & EVR_DAUPDF != 0 {
                 write_volatile(I3C2_CEVR, EVR_DAUPDF);
-                let devr0 = read_volatile(I3C2_DEVR0);
-                if devr0 & 1 != 0 {
-                    self.addr7 = ((devr0 >> 1) & 0x7F) as u8;
-                    #[cfg(feature = "bareboot")]
-                    {
-                        crate::bootloader::set_active_dynamic_node_id(self.addr7);
-                        crate::bootloader::set_active_bus_type(1);
+                if rcode == 0x06 {
+                    // RSTDAA: always clear DAVAL so repeated RSTDAA allows ENTDAA re-assignment
+                    write_volatile(I3C2_DEVR0, read_volatile(I3C2_DEVR0) & !1);
+                } else {
+                    let devr0 = read_volatile(I3C2_DEVR0);
+                    if devr0 & 1 != 0 {
+                        self.addr7 = ((devr0 >> 1) & 0x7F) as u8;
+                        #[cfg(feature = "bareboot")]
+                        {
+                            crate::bootloader::set_active_dynamic_node_id(self.addr7);
+                            crate::bootloader::set_active_bus_type(1);
+                        }
                     }
                 }
             }
 
-            let rmr = read_volatile(I3C2_RMR);
-            let rcode = ((rmr >> 8) & 0xFF) as u8;
             if rcode != self.last_ccc {
                 self.last_ccc = rcode;
                 if rcode == 0x06 {
-                    // RSTDAA: clear DAVAL so ENTDAA can re-assign
+                    // Fallback if DAUPDF was not latched before service() ran
                     write_volatile(I3C2_DEVR0, read_volatile(I3C2_DEVR0) & !1);
                 }
                 #[cfg(feature = "bareboot")]
@@ -481,13 +519,14 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize>
                 }
             }
 
-            if evr & EVR_ERRF != 0 {
+            if evr & (EVR_ERRF | EVR_WKPF) != 0 {
                 let _ = read_volatile(I3C2_SER);
-                write_volatile(I3C2_CEVR, EVR_ERRF | EVR_FCF | EVR_RXTGTENDF);
-                write_volatile(
-                    I3C2_CFGR,
-                    read_volatile(I3C2_CFGR) | CFGR_RXFLUSH | CFGR_TXFLUSH,
-                );
+                write_volatile(I3C2_CEVR, EVR_ERRF | EVR_FCF | EVR_RXTGTENDF | EVR_WKPF);
+                let cfgr = read_volatile(I3C2_CFGR);
+                // Toggle CFGR.EN (0 -> 1) alongside RX/TX flush so any wedged I3C2
+                // target FSM recovers without losing DEVR0 dynamic address assignment.
+                write_volatile(I3C2_CFGR, (cfgr & !1) | CFGR_RXFLUSH | CFGR_TXFLUSH);
+                write_volatile(I3C2_CFGR, cfgr | 1);
                 self.write_len = 0;
                 self.preload_read();
                 return Ok(ServiceOutcome::Idle);
@@ -646,19 +685,14 @@ mod tests {
     }
 
     #[test]
-    fn compute_epidr_uses_full_16bit_uid_mix_matching_bareboot() {
-        assert_eq!(compute_epidr(0, 0, 0), 0x0114 << 17);
-        assert_eq!(
-            compute_epidr(0x1234_5678, 0x0000_0000, 0x0000_0000),
-            (0x0114 << 17) | 0x5678
-        );
-        // Two UIDs that share the same low 4 bits must still produce distinct EPIDRs.
-        let a = compute_epidr(0x0000_0015, 0, 0);
-        let b = compute_epidr(0x0000_0025, 0, 0);
-        assert_ne!(a, b);
-        assert_eq!(a >> 17, 0x0114);
-        assert_eq!(b >> 17, 0x0114);
-        assert_eq!(a & 0xFFFF, 0x0015);
-        assert_eq!(b & 0xFFFF, 0x0025);
+    fn compute_epidr_folds_uid_into_writable_instance_id_nibble() {
+        assert_eq!(compute_epidr(0, 0, 0), 0x0104 << 17);
+        // Board A vs Board B real UIDs: both share nibble 0x6 at [15:12],
+        // so folding all 96 bits is required to separate their PIDs.
+        let board_a = compute_epidr(0x006c_0061, 0x3333_510f, 0x3335_3233);
+        let board_b = compute_epidr(0x005e_0064, 0x3333_510f, 0x3335_3233);
+        assert_ne!(board_a, board_b);
+        assert_eq!(board_a, 0x0208_D000);
+        assert_eq!(board_b, 0x0208_8000);
     }
 }
