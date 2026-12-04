@@ -38,4 +38,11 @@ impl BootloaderHandoff for Stm32H5Bootloader {
         }
         enter_bareboot(default_target())
     }
+
+    fn set_active_bus(&mut self, bus_type: u8, node_id: u8) {
+        // Delegate to the same free functions used by the I3C target's dynamic
+        // address assignment; the mailbox is built by `enter_bareboot`.
+        crate::bootloader::set_active_bus_type(bus_type);
+        crate::bootloader::set_active_dynamic_node_id(node_id);
+    }
 }

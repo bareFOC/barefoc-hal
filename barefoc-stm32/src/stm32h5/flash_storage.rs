@@ -8,7 +8,7 @@
 //! while firmware executes from Bank 1 without CPU stalling.
 
 use barefoc_core::control_table::{error_flags, ControlTable, EEPROM_AREA_SIZE};
-use barefoc_core::traits::storage::ConfigStorage;
+use barefoc_core::traits::storage::{BlobStorage, ConfigStorage};
 
 /// Magic identifier for valid flash configuration headers ("FISH" in ASCII / hex).
 pub const FLASH_MAGIC: u32 = 0x4649_5348;
@@ -25,6 +25,19 @@ pub const SECTOR_15_OFFSET: u32 = 0x0001_E000;
 
 /// Size of each STM32H5 flash sector in bytes (8 KiB).
 pub const SECTOR_SIZE: u32 = 8192;
+
+/// Offset within Sector 15 reserved for keyed `BlobStorage` records.
+///
+/// The ping-pong `ConfigStorage` record lives at the sector start (`RECORD_SIZE`
+/// bytes); blobs occupy a fixed region after it so the two never alias.
+pub const BLOB_AREA_OFFSET: u32 = 0x1000;
+/// Per-key blob slot size (one 4-byte magic, 4-byte length, up to 504 bytes
+/// payload and a 4-byte trailing CRC32 fit comfortably in one 512-byte slot).
+pub const BLOB_SLOT_SIZE: u32 = 512;
+/// Maximum payload length accepted by [`BlobStorage`] on this backend.
+pub const MAX_BLOB_LEN: usize = 504;
+/// Magic identifying a valid blob slot ("BLOB").
+pub const BLOB_MAGIC: u32 = 0x424C_4F42;
 
 /// Size of the flash persistence header in bytes.
 pub const HEADER_SIZE: usize = 32;
@@ -518,6 +531,90 @@ impl<B: FlashBackend> ConfigStorage for H5FlashStorage<B> {
         self.active_slot = None;
         self.next_seq = 1;
         Ok(())
+    }
+}
+
+/// Implement [`BlobStorage`] for [`H5FlashStorage`].
+///
+/// Blob keys map to fixed 512-byte slots in a reserved region of Sector 15,
+/// leaving the ping-pong configuration record at the sector start untouched.
+/// Each slot carries a magic, a little-endian length, the payload and a
+/// trailing IEEE CRC32 so partially-programmed slots are rejected.
+impl<B: FlashBackend> BlobStorage for H5FlashStorage<B> {
+    type Error = FlashStorageError;
+
+    fn load_blob(&mut self, key: u8, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        Self::validate_blob_key(key)?;
+        let offset = Self::blob_offset(key);
+        let mut slot = [0u8; BLOB_SLOT_SIZE as usize];
+        self.backend.read(offset, &mut slot).map_err(|_| FlashStorageError::ReadError)?;
+
+        let magic = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        if magic != BLOB_MAGIC {
+            return Err(FlashStorageError::VerifyError);
+        }
+        let len = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]) as usize;
+        if len > MAX_BLOB_LEN || buf.len() < len {
+            return Err(FlashStorageError::VerifyError);
+        }
+        let payload = &slot[8..8 + len];
+        let stored_crc = u32::from_le_bytes([
+            slot[8 + len],
+            slot[9 + len],
+            slot[10 + len],
+            slot[11 + len],
+        ]);
+        if crc32_ieee(payload) != stored_crc {
+            return Err(FlashStorageError::VerifyError);
+        }
+        buf[..len].copy_from_slice(payload);
+        Ok(len)
+    }
+
+    fn save_blob(&mut self, key: u8, data: &[u8]) -> Result<(), Self::Error> {
+        Self::validate_blob_key(key)?;
+        if data.len() > MAX_BLOB_LEN {
+            return Err(FlashStorageError::WriteError);
+        }
+        let offset = Self::blob_offset(key);
+        let mut slot = [0xFFu8; BLOB_SLOT_SIZE as usize];
+        slot[0..4].copy_from_slice(&BLOB_MAGIC.to_le_bytes());
+        slot[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        slot[8..8 + data.len()].copy_from_slice(data);
+        let crc = crc32_ieee(data);
+        slot[8 + data.len()..12 + data.len()].copy_from_slice(&crc.to_le_bytes());
+
+        self.backend.erase(offset, offset + BLOB_SLOT_SIZE).map_err(|_| FlashStorageError::EraseError)?;
+        self.backend.write(offset, &slot).map_err(|_| FlashStorageError::WriteError)?;
+
+        let mut readback = [0u8; BLOB_SLOT_SIZE as usize];
+        self.backend.read(offset, &mut readback).map_err(|_| FlashStorageError::ReadError)?;
+        if readback != slot {
+            return Err(FlashStorageError::VerifyError);
+        }
+        Ok(())
+    }
+
+    fn erase_blob(&mut self, key: u8) -> Result<(), Self::Error> {
+        Self::validate_blob_key(key)?;
+        let offset = Self::blob_offset(key);
+        self.backend.erase(offset, offset + BLOB_SLOT_SIZE).map_err(|_| FlashStorageError::EraseError)
+    }
+}
+
+impl<B: FlashBackend> H5FlashStorage<B> {
+    /// Reject keys whose slot would run past the end of Sector 15.
+    fn validate_blob_key(key: u8) -> Result<(), FlashStorageError> {
+        if BLOB_AREA_OFFSET + (key as u32 + 1) * BLOB_SLOT_SIZE > SECTOR_SIZE {
+            Err(FlashStorageError::WriteError)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Flash offset of the slot for a `BlobStorage` key.
+    fn blob_offset(key: u8) -> u32 {
+        SECTOR_15_OFFSET + BLOB_AREA_OFFSET + (key as u32) * BLOB_SLOT_SIZE
     }
 }
 

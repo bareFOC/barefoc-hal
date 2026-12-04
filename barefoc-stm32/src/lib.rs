@@ -54,6 +54,10 @@ pub mod bus_target_i3c;
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "multibus"))]
 pub mod bus_target_spi;
 
+/// Hardware-agnostic trait implementations (`MultiBusTarget`) for the H5 bus targets.
+#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "multibus"))]
+pub mod portability;
+
 /// Factory-calibrated internal temperature sensor; available on every
 /// supported STM32 family through the `internal-temp` feature (enabled
 /// automatically by the `stm32f4` / `stm32g4` / `stm32h5` family features).
@@ -77,8 +81,8 @@ pub use bootloader::{
     default_target, enter_bareboot, enter_bareboot_with_node_id, feed_iwdg, get_active_bus_type,
     get_active_dynamic_node_id, read_soft_reset_mailbox, request_bootloader_checked,
     request_bootloader_checked_with_node_id, set_active_bus_type, set_active_dynamic_node_id,
-    NotPresent, SoftResetMailbox, BOOT_LOOP_GUARD_ADDR, BOOT_LOOP_MAGIC, DEFAULT_APP_BASE,
-    DEFAULT_FLASH_BASE, DEFAULT_SRAM_TOP, SOFT_RESET_MAILBOX_ADDR,
+    NotPresent, SoftResetMailbox, Stm32Watchdog, BOOT_LOOP_GUARD_ADDR, BOOT_LOOP_MAGIC,
+    DEFAULT_APP_BASE, DEFAULT_FLASH_BASE, DEFAULT_SRAM_TOP, SOFT_RESET_MAILBOX_ADDR,
 };
 
 pub use adc::{Stm32AdcPin, Stm32AdcPinFixed};

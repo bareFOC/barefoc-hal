@@ -41,7 +41,7 @@ default = []
 embassy-stm32 = ["dep:embassy-stm32"]
 # Exposes the STM32 bus-target adapters (`bus_target_i2c` / `bus_target_spi`)
 # on top of the `barefoc-multibus` register-pointer server core.
-multibus = ["dep:barefoc-multibus"]
+multibus = ["dep:barefoc-multibus", "barefoc-multibus/control-table"]
 # TMAG5273 3D magnetic angle sensor driver and AnySensor adapter.
 tmag = ["dep:tmag-rs"]
 # BareBoot handsfree entry client (interrupt masking, mailbox cookie, reset).

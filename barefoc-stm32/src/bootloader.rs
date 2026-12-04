@@ -32,6 +32,7 @@
 //!   [`request_bootloader_checked`], which returns [`NotPresent`] instead.
 
 use barefoc_core::boot::{self, BootTarget, REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_START_APP};
+use barefoc_core::traits::Watchdog;
 
 /// Default bootloader flash base used by the legacy Katapult compatibility API.
 ///
@@ -75,6 +76,31 @@ pub fn feed_iwdg() {
     // a no-op if IWDG is not running.
     unsafe {
         core::ptr::write_volatile(0x4000_3000 as *mut u32, 0xAAAA);
+    }
+}
+
+/// Zero-sized platform handle implementing [`Watchdog`] over the STM32 IWDG
+/// and the BareBoot boot-loop guard.
+///
+/// Keeps the free functions [`feed_iwdg`] and [`clear_boot_loop_guard`] usable
+/// by legacy callers while giving `bareFOC` runners a chip-agnostic trait to
+/// program against.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stm32Watchdog;
+
+impl Watchdog for Stm32Watchdog {
+    fn init(&mut self, _timeout_ms: u32) {
+        // The IWDG on H5 is configured by the BSP / bootloader at startup;
+        // reconfiguring it here would risk a window violation. Legacy runner
+        // code programs the prescaler directly in `bareFOC/src/hal.rs`.
+    }
+
+    fn feed(&mut self) {
+        feed_iwdg();
+    }
+
+    fn clear_boot_guard(&mut self) {
+        clear_boot_loop_guard();
     }
 }
 
