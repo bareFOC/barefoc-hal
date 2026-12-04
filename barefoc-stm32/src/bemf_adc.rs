@@ -140,9 +140,19 @@ impl Stm32H5BemfAdc {
             core::hint::spin_loop();
         }
 
-        // 7. Configure TIM1 TRGO = Update event so ADC1 samples synchronously with PWM.
+        // 7. Configure TIM1 CH4 (internal, no pin) as PWM Mode 1 with CCR4 = 2
+        // and TRGO = OC4REF so ADC1 samples strictly at the CNT == 0 valley
+        // (center of the active PWM ON-time), never at the CNT == ARR crest.
+        let arr = pac::TIM1.arr().read().arr();
+        let ccr4 = if arr > 4 { 2 } else { 1 };
+        pac::TIM1.ccmr_output(1).modify(|w| {
+            w.set_ocm(1, pac::timer::vals::Ocm::PwmMode1); // CH4 is index 1 in ccmr_output(1)
+            w.set_ocpe(1, false);
+        });
+        pac::TIM1.ccr(3).write(|w| w.set_ccr(ccr4)); // CH4 is index 3
+        pac::TIM1.ccer().modify(|w| w.set_cce(3, true));
         pac::TIM1.cr2().modify(|w| {
-            w.set_mms(pac::timer::vals::Mms::Update);
+            w.set_mms(pac::timer::vals::Mms::CompareOc4);
         });
 
         // 8. Program injected sequence: JL = 1 (2 conversions), JEXTEN = RISING_EDGE, JEXTSEL = 0 (TIM1_TRGO).
