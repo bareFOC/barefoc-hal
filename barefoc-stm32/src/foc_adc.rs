@@ -138,8 +138,25 @@ impl Stm32LowSideFocAdc {
             }
         }
 
+        let arr = pac::TIM1.arr().read().arr();
+        let (ocm, ccr4) = match self.profile {
+            SampleProfile::BemfTerminal => (
+                pac::timer::vals::Ocm::PwmMode1,
+                if arr > 4 { 2 } else { 1 },
+            ),
+            SampleProfile::LowSideFoc => (
+                pac::timer::vals::Ocm::PwmMode2,
+                arr.saturating_sub(2).max(1),
+            ),
+        };
+        pac::TIM1.ccmr_output(1).modify(|w| {
+            w.set_ocm(1, ocm); // CH4 is index 1 in ccmr_output(1)
+            w.set_ocpe(1, false);
+        });
+        pac::TIM1.ccr(3).write(|w| w.set_ccr(ccr4)); // CH4 is index 3
+        pac::TIM1.ccer().modify(|w| w.set_cce(3, true));
         pac::TIM1.cr2().modify(|w| {
-            w.set_mms(pac::timer::vals::Mms::Update);
+            w.set_mms(pac::timer::vals::Mms::CompareOc4);
         });
 
         adc.jsqr().write(|w| {
@@ -152,6 +169,33 @@ impl Stm32LowSideFocAdc {
             w.set_jsq(3, self.config.vbus_or_phx_channel);
         });
         adc.cr().modify(|w| w.set_jadstart(true));
+    }
+
+    /// Samples `samples` zero-current `TIM1`-triggered `ADC1` frames at idle and
+    /// updates `zero_offsets` (`[CS_A, CS_B, CS_C]`) to eliminate CSA DC bias.
+    pub fn calibrate_zero_offsets(&mut self, samples: u32) {
+        let adc = pac::ADC1;
+        let count = samples.max(1);
+        let mut sum = [0.0f32; 3];
+        let mut got = 0u32;
+        let mut spins = 0u32;
+        while got < count && spins < 500_000 {
+            spins += 1;
+            if adc.isr().read().jeos() {
+                adc.isr().write(|w| {
+                    w.set_jeos(true);
+                    w.set_jeoc(true);
+                });
+                sum[0] += adc.jdr(0).read().jdata() as f32;
+                sum[1] += adc.jdr(1).read().jdata() as f32;
+                sum[2] += adc.jdr(2).read().jdata() as f32;
+                got += 1;
+            }
+        }
+        if got > 0 {
+            let inv = 1.0 / (got as f32);
+            self.config.zero_offsets = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+        }
     }
 
     /// Polls `ADC1` injected end-of-sequence (`JEOS`) without blocking and
