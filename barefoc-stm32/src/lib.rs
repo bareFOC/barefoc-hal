@@ -78,11 +78,12 @@ pub use katapult::{
 #[cfg(feature = "bareboot")]
 pub use bootloader::{
     barefoc_failsafe_recovery, before_reset_hook, clear_before_reset_hook, clear_boot_loop_guard,
-    default_target, enter_bareboot, enter_bareboot_with_node_id, feed_iwdg, get_active_bus_type,
-    get_active_dynamic_node_id, read_soft_reset_mailbox, request_bootloader_checked,
-    request_bootloader_checked_with_node_id, set_active_bus_type, set_active_dynamic_node_id,
-    NotPresent, SoftResetMailbox, Stm32Watchdog, BOOT_LOOP_GUARD_ADDR, BOOT_LOOP_MAGIC,
-    DEFAULT_APP_BASE, DEFAULT_FLASH_BASE, DEFAULT_SRAM_TOP, SOFT_RESET_MAILBOX_ADDR,
+    default_target, derive_uid_node_id, enter_bareboot, enter_bareboot_with_node_id, feed_iwdg,
+    get_active_bus_type, get_active_dynamic_node_id, read_soft_reset_mailbox,
+    request_bootloader_checked, request_bootloader_checked_with_node_id, set_active_bus_type,
+    set_active_dynamic_node_id, NotPresent, SoftResetMailbox, Stm32Watchdog, BOOT_LOOP_GUARD_ADDR,
+    BOOT_LOOP_MAGIC, DEFAULT_APP_BASE, DEFAULT_FLASH_BASE, DEFAULT_SRAM_TOP, REQUEST_APP,
+    REQUEST_BOOTLOADER, REQUEST_START_APP, SOFT_RESET_MAILBOX_ADDR,
 };
 
 pub use adc::{Stm32AdcPin, Stm32AdcPinFixed};

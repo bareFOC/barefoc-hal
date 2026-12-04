@@ -31,8 +31,12 @@
 //!   reset when no compatible bootloader is installed should use
 //!   [`request_bootloader_checked`], which returns [`NotPresent`] instead.
 
-use barefoc_core::boot::{self, BootTarget, REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_START_APP};
+use barefoc_core::boot::{self, BootTarget};
+pub use barefoc_core::boot::{REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_CANBOOT, REQUEST_START_APP};
+use barefoc_core::traits::uid::HardwareUid;
 use barefoc_core::traits::Watchdog;
+
+use crate::uid::Stm32Uid;
 
 /// Default bootloader flash base used by the legacy Katapult compatibility API.
 ///
@@ -219,7 +223,18 @@ pub fn write_soft_reset_mailbox(mb: &SoftResetMailbox) {
     unsafe { mb.write_to_addr(SOFT_RESET_MAILBOX_ADDR) };
 }
 
-/// Standard IEEE 802.3 CRC32 calculation.
+/// Derive an I2C/I3C node ID from the 96-bit STM32 factory UID via IEEE 802.3
+/// CRC32.
+///
+/// Extracted from `bareFOC/src/runners/board.rs` so every board uses the same
+/// canonical hardware UID and CRC implementation.
+pub fn derive_uid_node_id(uid: &Stm32Uid) -> u8 {
+    let bytes = uid.uid_bytes();
+    let crc = crc32_ieee(&bytes[..uid.uid_len()]);
+    0x10 + (crc % 97) as u8
+}
+
+/// Standard IEEE 802.3 CRC32 calculation of `data`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
@@ -563,6 +578,16 @@ mod tests {
     #[test]
     fn test_crc32_ieee_known_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn test_derive_uid_node_id_is_stable_and_in_range() {
+        let uid = Stm32Uid::from_bytes([
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+        ]);
+        let id = derive_uid_node_id(&uid);
+        assert!((0x10..=0x70).contains(&id));
+        assert_eq!(id, derive_uid_node_id(&uid));
     }
 
     #[test]
