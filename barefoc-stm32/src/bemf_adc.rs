@@ -86,7 +86,10 @@ impl Stm32H5BemfAdc {
         // 1. Enable GPIOA & ADC1 clocks.
         pac::RCC.ahb2enr().modify(|w| {
             w.set_gpioaen(true);
+            #[cfg(feature = "_stm32h5")]
             w.set_adc1en(true);
+            #[cfg(feature = "_stm32g4")]
+            w.set_adc12en(true);
         });
 
         // 2. Configure PA0, PA1, PA2, PA3 to Analog mode (MODER = 0b11, PUPDR = 0b00).

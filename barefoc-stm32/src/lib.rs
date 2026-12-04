@@ -19,7 +19,10 @@ pub mod katapult;
 
 pub mod adc;
 pub mod any_sensor;
-#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5"))]
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32h5", feature = "_stm32g4")
+))]
 pub mod bemf_adc;
 #[cfg(all(
     feature = "embassy-stm32",
@@ -79,7 +82,10 @@ pub use bootloader::{
 };
 
 pub use adc::{Stm32AdcPin, Stm32AdcPinFixed};
-#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5"))]
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32h5", feature = "_stm32g4")
+))]
 pub use bemf_adc::{BemfAdcChannels, BemfAdcSample, Stm32H5BemfAdc};
 #[cfg(all(
     feature = "embassy-stm32",
