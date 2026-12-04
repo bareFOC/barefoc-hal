@@ -21,6 +21,11 @@ pub mod adc;
 pub mod any_sensor;
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5"))]
 pub mod bemf_adc;
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32h5", feature = "_stm32g4")
+))]
+pub mod foc_adc;
 pub mod clock;
 pub mod encoder;
 pub mod i2c_bus;
@@ -76,6 +81,11 @@ pub use bootloader::{
 pub use adc::{Stm32AdcPin, Stm32AdcPinFixed};
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5"))]
 pub use bemf_adc::{BemfAdcChannels, BemfAdcSample, Stm32H5BemfAdc};
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32h5", feature = "_stm32g4")
+))]
+pub use foc_adc::{LowSideFocConfig, LowSideFocSample, SampleProfile, Stm32LowSideFocAdc};
 pub use any_sensor::{AnySensor, AnySensorBuildError, DummySensor, SensorType};
 pub use clock::DwtClock;
 pub use encoder::Stm32Encoder;
