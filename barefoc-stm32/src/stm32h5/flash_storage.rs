@@ -8,6 +8,7 @@
 //! while firmware executes from Bank 1 without CPU stalling.
 
 use barefoc_core::control_table::{error_flags, ControlTable, EEPROM_AREA_SIZE};
+use barefoc_core::kinematics::KinematicsConfig;
 use barefoc_core::traits::storage::{BlobStorage, ConfigStorage};
 
 /// Magic identifier for valid flash configuration headers ("FISH" in ASCII / hex).
@@ -56,34 +57,13 @@ pub const RECORD_SIZE: usize = HEADER_SIZE + PAYLOAD_V2_SIZE;
 
 /// Flash-persisted runtime kinematics configuration (`coupling_mask`, `sensor_map`,
 /// `DynamicTransmission` and outer PIDs).
+///
+/// The in-memory model lives in [`barefoc_core::kinematics::KinematicsConfig`];
+/// this record only adds the STM32H5 byte serialization boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KinematicsFlashConfig {
-    pub coupling_mask: u8,
-    pub sensor_map: [u8; 4],
-    pub transmission_type: u8,
-    pub outer_downsample: u8,
-    pub gear_ratio: f32,
-    pub backlash_delta: f32,
-    pub omega_thresh: f32,
-    pub torsional_stiffness: f32,
-    pub joint_offset_alpha: f32,
-    pub joint_offset_beta: f32,
-    pub diff_matrix: [f32; 4],
-    pub linkage_lengths: [f32; 4],
-    pub lut_mot_min: f32,
-    pub lut_mot_max: f32,
-    pub lut_points: u16,
-    pub lut_table: [f32; MAX_FLASH_LUT_POINTS],
-    pub outer_pid_alpha: [f32; 5],
-    pub outer_pid_beta: [f32; 5],
-    pub boundary_enabled: bool,
-    pub homing_mode: u8,
-    pub boundary_center: [f32; 2],
-    pub boundary_margin: f32,
-    pub boundary_r_max: [f32; MAX_FLASH_LUT_POINTS],
-    pub m_zero: [f32; 2],
-    pub corner_phi: f32,
-    pub corner_stop: [f32; 2],
+    /// Portable kinematics configuration carried by this flash record.
+    pub config: KinematicsConfig<MAX_FLASH_LUT_POINTS>,
 }
 
 impl Default for KinematicsFlashConfig {
@@ -92,83 +72,83 @@ impl Default for KinematicsFlashConfig {
     }
 }
 
+impl core::ops::Deref for KinematicsFlashConfig {
+    type Target = KinematicsConfig<MAX_FLASH_LUT_POINTS>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+impl core::ops::DerefMut for KinematicsFlashConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.config
+    }
+}
+
 impl KinematicsFlashConfig {
     /// Const-evaluable factory default kinematics configuration.
     pub const fn default_const() -> Self {
         Self {
-            coupling_mask: 0x00,
-            sensor_map: [0, 1, 2, 3],
-            transmission_type: 0, // LinearGear
-            outer_downsample: 10,
-            gear_ratio: 1.0,
-            backlash_delta: 0.0,
-            omega_thresh: 0.0,
-            torsional_stiffness: 0.0,
-            joint_offset_alpha: 0.0,
-            joint_offset_beta: 0.0,
-            diff_matrix: [0.5, 0.5, 0.5, -0.5],
-            linkage_lengths: [1.0, 1.0, 1.0, 1.0],
-            lut_mot_min: 0.0,
-            lut_mot_max: 1.0,
-            lut_points: 0,
-            lut_table: [0.0; MAX_FLASH_LUT_POINTS],
-            outer_pid_alpha: [20.0, 0.0, 0.0, 50.0, 0.0],
-            outer_pid_beta: [20.0, 0.0, 0.0, 50.0, 0.0],
-            boundary_enabled: false,
-            homing_mode: 0,
-            boundary_center: [0.0, 0.0],
-            boundary_margin: 0.02,
-            boundary_r_max: [0.0; MAX_FLASH_LUT_POINTS],
-            m_zero: [0.0, 0.0],
-            corner_phi: 0.0,
-            corner_stop: [0.0, 0.0],
+            config: KinematicsConfig::default_const(),
         }
+    }
+
+    /// Wrap a portable configuration into this flash record.
+    pub const fn from_config(config: KinematicsConfig<MAX_FLASH_LUT_POINTS>) -> Self {
+        Self { config }
+    }
+
+    /// Borrow the portable configuration carried by this flash record.
+    pub const fn to_config(&self) -> KinematicsConfig<MAX_FLASH_LUT_POINTS> {
+        self.config
     }
     /// Serialize kinematics configuration to 288 little-endian bytes.
     pub fn to_bytes(&self) -> [u8; KINEMATICS_AREA_SIZE] {
+        let cfg = &self.config;
         let mut buf = [0u8; KINEMATICS_AREA_SIZE];
-        buf[0] = self.coupling_mask;
-        buf[1..5].copy_from_slice(&self.sensor_map);
+        buf[0] = cfg.coupling_mask;
+        buf[1..5].copy_from_slice(&cfg.sensor_map);
         // buf[5] is intentionally reserved (zero) to keep later offsets stable.
-        buf[6] = self.transmission_type;
-        buf[7] = self.outer_downsample;
-        buf[8..12].copy_from_slice(&self.gear_ratio.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.backlash_delta.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.omega_thresh.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.torsional_stiffness.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.joint_offset_alpha.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.joint_offset_beta.to_le_bytes());
-        for (i, &v) in self.diff_matrix.iter().enumerate() {
+        buf[6] = cfg.transmission_type;
+        buf[7] = cfg.outer_downsample;
+        buf[8..12].copy_from_slice(&cfg.gear_ratio.to_le_bytes());
+        buf[12..16].copy_from_slice(&cfg.backlash_delta.to_le_bytes());
+        buf[16..20].copy_from_slice(&cfg.omega_thresh.to_le_bytes());
+        buf[20..24].copy_from_slice(&cfg.torsional_stiffness.to_le_bytes());
+        buf[24..28].copy_from_slice(&cfg.joint_offset_alpha.to_le_bytes());
+        buf[28..32].copy_from_slice(&cfg.joint_offset_beta.to_le_bytes());
+        for (i, &v) in cfg.diff_matrix.iter().enumerate() {
             buf[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (i, &v) in self.linkage_lengths.iter().enumerate() {
+        for (i, &v) in cfg.linkage_lengths.iter().enumerate() {
             buf[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        buf[64..68].copy_from_slice(&self.lut_mot_min.to_le_bytes());
-        buf[68..72].copy_from_slice(&self.lut_mot_max.to_le_bytes());
-        buf[72..74].copy_from_slice(&self.lut_points.to_le_bytes());
-        for (i, &v) in self.lut_table.iter().enumerate() {
+        buf[64..68].copy_from_slice(&cfg.lut_mot_min.to_le_bytes());
+        buf[68..72].copy_from_slice(&cfg.lut_mot_max.to_le_bytes());
+        buf[72..74].copy_from_slice(&cfg.lut_points.to_le_bytes());
+        for (i, &v) in cfg.lut_table.iter().enumerate() {
             buf[76 + i * 4..80 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (i, &v) in self.outer_pid_alpha.iter().enumerate() {
+        for (i, &v) in cfg.outer_pid_alpha.iter().enumerate() {
             buf[140 + i * 4..144 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (i, &v) in self.outer_pid_beta.iter().enumerate() {
+        for (i, &v) in cfg.outer_pid_beta.iter().enumerate() {
             buf[160 + i * 4..164 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        buf[180] = if self.boundary_enabled { 1 } else { 0 };
-        buf[181] = self.homing_mode;
-        buf[184..188].copy_from_slice(&self.boundary_center[0].to_le_bytes());
-        buf[188..192].copy_from_slice(&self.boundary_center[1].to_le_bytes());
-        buf[192..196].copy_from_slice(&self.boundary_margin.to_le_bytes());
-        for (i, &v) in self.boundary_r_max.iter().enumerate() {
+        buf[180] = if cfg.boundary_enabled { 1 } else { 0 };
+        buf[181] = cfg.homing_mode;
+        buf[184..188].copy_from_slice(&cfg.boundary_center[0].to_le_bytes());
+        buf[188..192].copy_from_slice(&cfg.boundary_center[1].to_le_bytes());
+        buf[192..196].copy_from_slice(&cfg.boundary_margin.to_le_bytes());
+        for (i, &v) in cfg.boundary_r_max.iter().enumerate() {
             buf[196 + i * 4..200 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
-        buf[260..264].copy_from_slice(&self.m_zero[0].to_le_bytes());
-        buf[264..268].copy_from_slice(&self.m_zero[1].to_le_bytes());
-        buf[268..272].copy_from_slice(&self.corner_phi.to_le_bytes());
-        buf[272..276].copy_from_slice(&self.corner_stop[0].to_le_bytes());
-        buf[276..280].copy_from_slice(&self.corner_stop[1].to_le_bytes());
+        buf[260..264].copy_from_slice(&cfg.m_zero[0].to_le_bytes());
+        buf[264..268].copy_from_slice(&cfg.m_zero[1].to_le_bytes());
+        buf[268..272].copy_from_slice(&cfg.corner_phi.to_le_bytes());
+        buf[272..276].copy_from_slice(&cfg.corner_stop[0].to_le_bytes());
+        buf[276..280].copy_from_slice(&cfg.corner_stop[1].to_le_bytes());
         buf
     }
 
@@ -205,33 +185,35 @@ impl KinematicsFlashConfig {
             boundary_r_max[i] = read_f32(196 + i * 4);
         }
         Some(Self {
-            coupling_mask: buf[0],
-            sensor_map: [buf[1], buf[2], buf[3], buf[4]],
-            // buf[5] is reserved; every later offset is unchanged from v2.
-            transmission_type: buf[6],
-            outer_downsample: buf[7],
-            gear_ratio: read_f32(8),
-            backlash_delta: read_f32(12),
-            omega_thresh: read_f32(16),
-            torsional_stiffness: read_f32(20),
-            joint_offset_alpha: read_f32(24),
-            joint_offset_beta: read_f32(28),
-            diff_matrix,
-            linkage_lengths,
-            lut_mot_min: read_f32(64),
-            lut_mot_max: read_f32(68),
-            lut_points: u16::from_le_bytes([buf[72], buf[73]]),
-            lut_table,
-            outer_pid_alpha,
-            outer_pid_beta,
-            boundary_enabled: buf[180] != 0,
-            homing_mode: buf[181],
-            boundary_center: [read_f32(184), read_f32(188)],
-            boundary_margin: read_f32(192),
-            boundary_r_max,
-            m_zero: [read_f32(260), read_f32(264)],
-            corner_phi: read_f32(268),
-            corner_stop: [read_f32(272), read_f32(276)],
+            config: KinematicsConfig {
+                coupling_mask: buf[0],
+                sensor_map: [buf[1], buf[2], buf[3], buf[4]],
+                // buf[5] is reserved; every later offset is unchanged from v2.
+                transmission_type: buf[6],
+                outer_downsample: buf[7],
+                gear_ratio: read_f32(8),
+                backlash_delta: read_f32(12),
+                omega_thresh: read_f32(16),
+                torsional_stiffness: read_f32(20),
+                joint_offset_alpha: read_f32(24),
+                joint_offset_beta: read_f32(28),
+                diff_matrix,
+                linkage_lengths,
+                lut_mot_min: read_f32(64),
+                lut_mot_max: read_f32(68),
+                lut_points: u16::from_le_bytes([buf[72], buf[73]]),
+                lut_table,
+                outer_pid_alpha,
+                outer_pid_beta,
+                boundary_enabled: buf[180] != 0,
+                homing_mode: buf[181],
+                boundary_center: [read_f32(184), read_f32(188)],
+                boundary_margin: read_f32(192),
+                boundary_r_max,
+                m_zero: [read_f32(260), read_f32(264)],
+                corner_phi: read_f32(268),
+                corner_stop: [read_f32(272), read_f32(276)],
+            },
         })
     }
 }
@@ -800,5 +782,35 @@ mod tests {
         assert_eq!(bytes[5], 0, "buf[5] is reserved");
         assert_eq!(bytes[6], 2, "later offsets are unchanged");
         assert_eq!(KinematicsFlashConfig::from_bytes(&bytes), Some(kin));
+    }
+
+    #[test]
+    fn test_core_config_conversion_round_trip() {
+        let mut config = KinematicsConfig::<MAX_FLASH_LUT_POINTS>::default();
+        config.coupling_mask = 0x0A;
+        config.sensor_map = [1, 0, 3, 2];
+        config.transmission_type = 3;
+        config.gear_ratio = 1.75;
+        config.diff_matrix = [1.0, 0.0, 0.5, -0.5];
+        config.lut_points = 5;
+        config.lut_table[4] = 0.42;
+        config.boundary_enabled = true;
+        config.homing_mode = 1;
+        config.boundary_center = [0.3, -0.2];
+        config.boundary_r_max = [0.9; MAX_FLASH_LUT_POINTS];
+        config.corner_phi = 1.2;
+        config.corner_stop = [0.4, 0.6];
+
+        let flash = KinematicsFlashConfig::from_config(config);
+        assert_eq!(flash.config, config);
+        assert_eq!(flash.to_config(), config);
+        assert_eq!(flash.coupling_mask, 0x0A);
+        assert_eq!(flash.gear_ratio, 1.75);
+
+        // Byte serialization must be unchanged by the in-memory ownership move.
+        let bytes = flash.to_bytes();
+        let decoded = KinematicsFlashConfig::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.config, config);
+        assert_eq!(decoded.to_bytes(), bytes);
     }
 }
