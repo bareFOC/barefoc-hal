@@ -5,6 +5,7 @@
 //! are sampled synchronously during the PWM window without blocking the control loop.
 
 use barefoc_core::motor::FloatingPhase;
+use barefoc_core::traits::adc::{BemfSample, BemfSampler};
 use embassy_stm32::pac;
 
 /// ADC1 channel mapping for BEMF sensing (`COMMON` and `PH_A`/`PH_B`/`PH_C`).
@@ -211,5 +212,20 @@ impl Stm32H5BemfAdc {
             w.set_jsq(0, ch_common);
             w.set_jsq(1, ch_phase);
         });
+    }
+}
+
+impl BemfSampler for Stm32H5BemfAdc {
+    #[inline]
+    fn set_floating_phase(&mut self, phase: FloatingPhase) {
+        Stm32H5BemfAdc::set_floating_phase(self, phase);
+    }
+
+    #[inline]
+    fn poll_bemf_sample(&self) -> Option<BemfSample> {
+        self.poll_sample().map(|s| BemfSample {
+            common_v: s.common_v,
+            phase_v: s.phase_v,
+        })
     }
 }

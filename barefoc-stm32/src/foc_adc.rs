@@ -4,6 +4,7 @@
 //! Runs zero-allocation `f32` Clarke reconstruction and modulation-index clamping
 //! for `STM32G4` (Microspora) and `STM32H5` (Miniata).
 
+use barefoc_core::traits::adc::{LowSideFocSampleData, LowSideFocSampler};
 use embassy_stm32::pac;
 
 /// Trigger/acquisition profile for the unified `TIM1` -> `ADC1` pipeline.
@@ -152,5 +153,20 @@ impl Stm32LowSideFocAdc {
             i_ab: (i_alpha, i_beta),
             v_bus,
         })
+    }
+}
+
+impl LowSideFocSampler for Stm32LowSideFocAdc {
+    #[inline]
+    fn poll_foc_sample(&self) -> Option<LowSideFocSampleData> {
+        self.poll_sample().map(|s| LowSideFocSampleData {
+            i_ab: s.i_ab,
+            v_bus: s.v_bus,
+        })
+    }
+
+    #[inline]
+    fn clamp_hfi_duty(&self, duty: f32) -> f32 {
+        Stm32LowSideFocAdc::clamp_hfi_duty(self, duty)
     }
 }
