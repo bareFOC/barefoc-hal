@@ -98,14 +98,50 @@ impl Stm32LowSideFocAdc {
         }
     }
 
-    /// Configures `TIM1` `TRGO` = `Update` and arms `ADC1` 4-channel injected sequence
-    /// (`CS_A`, `CS_B`, `CS_C`, `Vbus/PH_x`) on `TIM1_TRGO` rising edge.
+    /// Configures `ADC1` clock/analog/enable if needed, sets `TIM1` `TRGO` = `Update`,
+    /// and arms `ADC1` 4-channel injected sequence (`CS_A`, `CS_B`, `CS_C`, `Vbus/PH_x`).
     pub fn init(&self) {
+        // Ensure GPIOA & ADC1 clocks are enabled before touching ADC1 registers.
+        pac::RCC.ahb2enr().modify(|w| {
+            w.set_gpioaen(true);
+            #[cfg(feature = "_stm32h5")]
+            w.set_adc1en(true);
+            #[cfg(feature = "_stm32g4")]
+            w.set_adc12en(true);
+        });
+        // Configure PA0, PA4, PA5, PA6 as analog inputs (Miniata COMMON + CS_A/B/C).
+        pac::GPIOA.moder().modify(|w| {
+            w.set_moder(0, pac::gpio::vals::Moder::Analog);
+            w.set_moder(4, pac::gpio::vals::Moder::Analog);
+            w.set_moder(5, pac::gpio::vals::Moder::Analog);
+            w.set_moder(6, pac::gpio::vals::Moder::Analog);
+        });
+
+        let adc = pac::ADC1;
+        if !adc.cr().read().aden() {
+            adc.cr().modify(|w| w.set_deeppwd(false));
+            adc.cr().modify(|w| w.set_advregen(true));
+            for _ in 0..2_000 {
+                core::hint::spin_loop();
+            }
+            adc.cr().modify(|w| {
+                w.set_adcaldif(false);
+                w.set_adcal(true);
+            });
+            while adc.cr().read().adcal() {
+                core::hint::spin_loop();
+            }
+            adc.isr().write(|w| w.set_adrdy(true));
+            adc.cr().modify(|w| w.set_aden(true));
+            while !adc.isr().read().adrdy() {
+                core::hint::spin_loop();
+            }
+        }
+
         pac::TIM1.cr2().modify(|w| {
             w.set_mms(pac::timer::vals::Mms::Update);
         });
 
-        let adc = pac::ADC1;
         adc.jsqr().write(|w| {
             w.set_jl(3); // 4 injected conversions
             w.set_jextsel(0); // TIM1_TRGO
