@@ -210,6 +210,15 @@ pub fn read_soft_reset_mailbox() -> Option<SoftResetMailbox> {
     }
 }
 
+/// Write a [`SoftResetMailbox`] to [`SOFT_RESET_MAILBOX_ADDR`].
+///
+/// # Safety
+/// Soundness relies on [`SOFT_RESET_MAILBOX_ADDR`] pointing to the reserved
+/// 32-byte uninitialized SRAM mailbox region in `memory.x`.
+pub fn write_soft_reset_mailbox(mb: &SoftResetMailbox) {
+    unsafe { mb.write_to_addr(SOFT_RESET_MAILBOX_ADDR) };
+}
+
 /// Standard IEEE 802.3 CRC32 calculation.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;

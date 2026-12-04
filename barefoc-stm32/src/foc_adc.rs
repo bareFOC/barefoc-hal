@@ -314,8 +314,8 @@ impl Stm32LowSideFocAdc {
             }
             SampleProfile::LowSideFoc => {
                 pac::TIM1.cr2().modify(|w| {
-                    w.set_mms(pac::timer::vals::Mms::Update); // TRGO at V0 valley
-                    w.set_mms2(pac::timer::vals::Mms2::CompareOc4); // TRGO2 at V7/CC4 peak
+                    w.set_mms(pac::timer::vals::Mms::CompareOc4); // TRGO strictly at V0 (CNT == ARR-2)
+                    w.set_mms2(pac::timer::vals::Mms2::Update); // TRGO2 for regular Vbus/PH_x
                 });
             }
         }
