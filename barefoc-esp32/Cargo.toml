@@ -9,6 +9,7 @@ description = "Official ESP32 hardware abstraction bridges for barefoc, ported f
 
 [dependencies]
 barefoc-core = { path = "../../barefoc-core" }
+bareboot-helper = { path = "../../bareboot-helper", optional = true }
 embedded-hal = { workspace = true }
 libm = { workspace = true }
 
@@ -25,7 +26,7 @@ default = []
 
 ## BareBoot handsfree entry (mailbox cookie + esp-hal software reset).
 ## Requires a target-chip feature to provide `esp_hal::system::software_reset`.
-bareboot = ["barefoc-core/boot"]
+bareboot = ["dep:bareboot-helper"]
 
 ## Enable Embassy time driver and async runtime integration
 embassy = ["dep:embassy-time", "esp-rtos?/embassy"]

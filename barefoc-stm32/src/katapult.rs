@@ -17,10 +17,10 @@
 //! All items below are deprecated aliases; they forward to the current API
 //! rather than duplicating the mailbox/reset logic.
 
-#[deprecated(note = "use barefoc_core::boot::REQUEST_BOOTLOADER (or ::REQUEST_CANBOOT) instead")]
-pub const REQUEST_CANBOOT: u64 = barefoc_core::boot::REQUEST_BOOTLOADER;
+#[deprecated(note = "use bareboot_helper::REQUEST_BOOTLOADER (or ::REQUEST_CANBOOT) instead")]
+pub const REQUEST_CANBOOT: u64 = bareboot_helper::REQUEST_BOOTLOADER;
 
-#[deprecated(note = "use barefoc_core::boot::BootTarget / bootloader::default_target() instead")]
+#[deprecated(note = "use bareboot_helper::BootTarget / bootloader::default_target() instead")]
 pub const FLASH_BOOT_ADDRESS: usize = crate::bootloader::DEFAULT_FLASH_BASE as usize;
 
 #[deprecated(

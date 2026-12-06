@@ -20,7 +20,7 @@
 //!
 //! # Presence policy (doc section 4.1)
 //!
-//! [`enter_bareboot`] calls [`barefoc_core::boot::BootTarget::is_present`] first:
+//! [`enter_bareboot`] calls [`bareboot_helper::BootTarget::is_present`] first:
 //!
 //! - **present** — write the cookie to the mailbox derived from the bootloader
 //!   vector table (`mailbox_addr()`), preserving the Katapult contract;
@@ -31,8 +31,8 @@
 //!   reset when no compatible bootloader is installed should use
 //!   [`request_bootloader_checked`], which returns [`NotPresent`] instead.
 
-use barefoc_core::boot::{self, BootTarget};
-pub use barefoc_core::boot::{REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_CANBOOT, REQUEST_START_APP};
+use bareboot_helper::{self as boot, BootTarget};
+pub use bareboot_helper::{REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_CANBOOT, REQUEST_START_APP};
 use barefoc_core::traits::uid::HardwareUid;
 use barefoc_core::traits::Watchdog;
 
@@ -108,109 +108,65 @@ impl Watchdog for Stm32Watchdog {
     }
 }
 
+/// Forwarding impl so the transport-agnostic `BareBootHelper` can clear
+/// the guard through this crate's watchdog handle without depending on
+/// `barefoc-core` traits.
+impl bareboot_helper::BootGuard for Stm32Watchdog {
+    fn clear_boot_guard(&mut self) {
+        barefoc_core::traits::Watchdog::clear_boot_guard(self)
+    }
+}
+
 /// Address of the uninitialized SRAM mailbox across warm resets on STM32H503.
 ///
 /// Spans `0x2000_7FE0..0x2000_8000` (32 bytes at the top of 32 KiB SRAM).
 pub const SOFT_RESET_MAILBOX_ADDR: usize = 0x2000_7FE0;
 
-/// Cross-reset communication mailbox placed in uninitialized SRAM at `0x2000_7FE0`.
-///
-/// Preserves dynamically assigned bus address and transport selection across
-/// soft resets without flash memory wear. Total size is 32 bytes (`0x2000_7FE0..0x2000_8000`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SoftResetMailbox {
-    /// Katapult / BareBoot entry magic token (`0x5984_E3FA_6CA1_589B`).
-    pub magic: u64,
-    /// Active dynamic node ID on bus (e.g. 0x42).
-    pub dynamic_node_id: u8,
-    /// Communication bus type (0 = unspecified, 1 = I2C, 2 = I3C, 3 = CAN, 4 = UART).
-    pub bus_type: u8,
-    /// Reserved flags.
-    pub flags: u16,
-    /// Dynamic CAN assigned ID.
-    pub can_assigned_id: u32,
-    /// Reserved padding to 28 bytes before CRC32.
-    pub reserved: [u32; 3],
-    /// IEEE 802.3 CRC32 calculated over bytes 0..28.
-    pub crc32: u32,
+/// Cross-reset mailbox type — single source of truth is
+/// `bareboot-protocol::SoftResetMailbox` (32-byte repr(C), CRC32-IEEE,
+/// `BUS_TYPE_*` encoding: I2C=0, I3C=1, CAN=2, UART=3, USB=4). Re-exported
+/// here so existing `barefoc_stm32::bootloader::SoftResetMailbox` paths
+/// keep working against the one canonical definition.
+pub use bareboot_helper::SoftResetMailbox;
+
+/// Build a bootloader-request mailbox (the historical stm32-side
+/// `SoftResetMailbox::new(node, bus)` shape, now over the protocol type).
+pub fn new_bootloader_mailbox(dynamic_node_id: u8, bus_type: u8) -> SoftResetMailbox {
+    SoftResetMailbox::new(REQUEST_BOOTLOADER, dynamic_node_id, bus_type)
 }
 
-impl SoftResetMailbox {
-    pub const MAGIC: u64 = REQUEST_BOOTLOADER;
-    pub const MAGIC_APP: u64 = REQUEST_APP;
-    pub const MAGIC_START_APP: u64 = REQUEST_START_APP;
-
-    /// Create a new `SoftResetMailbox` with the default bootloader request magic token.
-    pub fn new(dynamic_node_id: u8, bus_type: u8) -> Self {
-        Self::with_magic(Self::MAGIC, dynamic_node_id, bus_type)
-    }
-
-    /// Create a new `SoftResetMailbox` with custom magic token, dynamic node ID, and bus type.
-    pub fn with_magic(magic: u64, dynamic_node_id: u8, bus_type: u8) -> Self {
-        let mut mb = Self {
-            magic,
-            dynamic_node_id,
-            bus_type,
-            flags: 0,
-            can_assigned_id: 0,
-            reserved: [0; 3],
-            crc32: 0,
-        };
-        mb.crc32 = mb.compute_crc32();
-        mb
-    }
-
-    /// Compute IEEE 802.3 CRC32 over the first 28 bytes.
-    pub fn compute_crc32(&self) -> u32 {
-        let mut bytes = [0u8; 28];
-        bytes[0..8].copy_from_slice(&self.magic.to_le_bytes());
-        bytes[8] = self.dynamic_node_id;
-        bytes[9] = self.bus_type;
-        bytes[10..12].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.can_assigned_id.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.reserved[0].to_le_bytes());
-        bytes[20..24].copy_from_slice(&self.reserved[1].to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.reserved[2].to_le_bytes());
-        crc32_ieee(&bytes)
-    }
-
-    /// Check whether the mailbox holds a valid magic token and a valid CRC32.
-    ///
-    /// Accepts [`REQUEST_BOOTLOADER`], [`REQUEST_APP`], and [`REQUEST_START_APP`].
-    pub fn is_valid(&self) -> bool {
-        (self.magic == Self::MAGIC || self.magic == REQUEST_APP || self.magic == REQUEST_START_APP)
-            && self.crc32 == self.compute_crc32()
-    }
-
-    /// Write this mailbox volatilely to an SRAM address.
-    pub unsafe fn write_to_addr(&self, addr: usize) {
-        #[cfg(not(test))]
-        {
-            let ptr = addr as *mut SoftResetMailbox;
-            core::ptr::write_volatile(ptr, *self);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        }
-        #[cfg(test)]
-        {
-            let _ = (addr, self);
-        }
-    }
+/// Validity check accepting all three handoff magics
+/// (`REQUEST_BOOTLOADER` / `REQUEST_APP` / `REQUEST_START_APP`) plus CRC.
+/// The protocol type's inherent `is_valid` accepts only the first two;
+/// Katapult-era `REQUEST_START_APP` mailboxes must also be honored.
+pub fn mailbox_is_valid(mb: &SoftResetMailbox) -> bool {
+    (mb.magic == REQUEST_BOOTLOADER || mb.magic == REQUEST_APP || mb.magic == REQUEST_START_APP)
+        && mb.crc32 == mb.compute_crc32()
 }
+
+/// Transport-agnostic application helper (trigger decoders + entry
+/// policy); see `bareboot_helper::BareBootHelper`.
+pub use bareboot_helper::{
+    BareBootHelper, NotPresent, BUS_TYPE_CAN, BUS_TYPE_I2C, BUS_TYPE_I3C, BUS_TYPE_UART,
+    BUS_TYPE_USB,
+};
 
 /// Read the uninitialized SRAM soft-reset mailbox at [`SOFT_RESET_MAILBOX_ADDR`].
 ///
 /// Returns `Some(SoftResetMailbox)` if the mailbox exists, holds a valid magic token
 /// (`REQUEST_BOOTLOADER`, `REQUEST_APP`, or `REQUEST_START_APP`), and passes IEEE 802.3 CRC32 verification.
 pub fn read_soft_reset_mailbox() -> Option<SoftResetMailbox> {
-    unsafe {
-        let ptr = SOFT_RESET_MAILBOX_ADDR as *const SoftResetMailbox;
-        let mb = core::ptr::read_volatile(ptr);
-        if mb.is_valid() {
-            Some(mb)
-        } else {
-            None
-        }
+    // SAFETY: SOFT_RESET_MAILBOX_ADDR is the reserved 32-byte uninit SRAM
+    // mailbox; a single volatile byte-array read never forms a reference
+    // to uninitialized typed data.
+    let bytes = unsafe {
+        core::ptr::read_volatile(SOFT_RESET_MAILBOX_ADDR as *const [u8; 32])
+    };
+    let mb = SoftResetMailbox::from_bytes(&bytes);
+    if mailbox_is_valid(&mb) {
+        Some(mb)
+    } else {
+        None
     }
 }
 
@@ -220,7 +176,17 @@ pub fn read_soft_reset_mailbox() -> Option<SoftResetMailbox> {
 /// Soundness relies on [`SOFT_RESET_MAILBOX_ADDR`] pointing to the reserved
 /// 32-byte uninitialized SRAM mailbox region in `memory.x`.
 pub fn write_soft_reset_mailbox(mb: &SoftResetMailbox) {
-    unsafe { mb.write_to_addr(SOFT_RESET_MAILBOX_ADDR) };
+    #[cfg(not(test))]
+    // SAFETY: SOFT_RESET_MAILBOX_ADDR is the reserved 32-byte uninit SRAM
+    // mailbox (see struct docs); one volatile store of the serialized
+    // form, ordered by a SeqCst fence before the caller's reset sequence.
+    unsafe {
+        let ptr = SOFT_RESET_MAILBOX_ADDR as *mut [u8; 32];
+        core::ptr::write_volatile(ptr, mb.to_bytes());
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    let _ = mb;
 }
 
 /// Derive an I2C/I3C node ID from the 96-bit STM32 factory UID via IEEE 802.3
@@ -280,9 +246,9 @@ pub fn default_target() -> BootTarget {
 }
 
 /// Returned by [`request_bootloader_checked`] when the bootloader vector table
-/// does not look like a Katapult/BareBoot-compatible bootloader.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NotPresent;
+/// does not look like a Katapult/BareBoot-compatible bootloader. The type
+/// itself is `bareboot_helper::NotPresent`, re-exported above so both
+/// layers share one definition.
 
 /// Optional driver-disarm callback invoked immediately before the cookie is
 /// written and the reset is issued.
@@ -496,9 +462,9 @@ pub fn enter_bareboot(target: BootTarget) -> ! {
 pub fn enter_bareboot_with_node_id(target: BootTarget, dynamic_node_id: u8, bus_type: u8) -> ! {
     disable_irq_and_disarm();
 
-    let mailbox = SoftResetMailbox::new(dynamic_node_id, bus_type);
+    let mailbox = new_bootloader_mailbox(dynamic_node_id, bus_type);
     unsafe {
-        mailbox.write_to_addr(SOFT_RESET_MAILBOX_ADDR);
+        write_soft_reset_mailbox(&mailbox);
     }
 
     let is_present = {
@@ -548,9 +514,9 @@ pub fn request_bootloader_checked_with_node_id(
     }
     disable_irq_and_disarm();
 
-    let mailbox = SoftResetMailbox::new(dynamic_node_id, bus_type);
+    let mailbox = new_bootloader_mailbox(dynamic_node_id, bus_type);
     unsafe {
-        mailbox.write_to_addr(SOFT_RESET_MAILBOX_ADDR);
+        write_soft_reset_mailbox(&mailbox);
     }
 
     let mailbox = target.mailbox_addr();
@@ -592,18 +558,18 @@ mod tests {
 
     #[test]
     fn test_soft_reset_mailbox_creation_and_validation() {
-        let mb = SoftResetMailbox::new(0x42, 2);
+        let mb = SoftResetMailbox::new(REQUEST_BOOTLOADER, 0x42, 2);
         assert_eq!(mb.magic, REQUEST_BOOTLOADER);
         assert_eq!(mb.dynamic_node_id, 0x42);
         assert_eq!(mb.bus_type, 2);
         assert!(mb.is_valid());
 
         // Test REQUEST_APP and REQUEST_START_APP
-        let mb_app = SoftResetMailbox::with_magic(REQUEST_APP, 0x42, 1);
+        let mb_app = SoftResetMailbox::new(REQUEST_APP, 0x42, 1);
         assert!(mb_app.is_valid());
 
-        let mb_start_app = SoftResetMailbox::with_magic(REQUEST_START_APP, 0x42, 1);
-        assert!(mb_start_app.is_valid());
+        let mb_start_app = SoftResetMailbox::new(REQUEST_START_APP, 0x42, 1);
+        assert!(mailbox_is_valid(&mb_start_app));
 
         let mut corrupted = mb;
         corrupted.dynamic_node_id = 0x43;
@@ -663,7 +629,7 @@ mod tests {
         unsafe {
             assert!(HOOK_CALLED);
         }
-        let mb = SoftResetMailbox::new(0x40, 0);
+        let mb = new_bootloader_mailbox(0x40, 0);
         assert_eq!(mb.magic, REQUEST_BOOTLOADER);
         assert_eq!(mb.magic, 0x5984E3FA6CA1589B);
         assert!(mb.is_valid());

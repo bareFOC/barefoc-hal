@@ -1,7 +1,7 @@
 //! BareBoot handsfree re-entry for Puya PY32 (PY32F072 / PY32F403).
 
-use barefoc_core::boot::{BootTarget, REQUEST_BOOTLOADER};
-use barefoc_core::traits::bootloader::{BootTargetProvider, BootloaderHandoff};
+use bareboot_helper::{BootTarget, REQUEST_BOOTLOADER};
+use bareboot_helper::BootloaderHandoff;
 
 pub const PY32_FLASH_BASE: u32 = 0x0800_0000;
 pub const PY32_APP_BASE: u32 = 0x0800_4000;
@@ -11,7 +11,7 @@ pub const PY32F403_SRAM_TOP: u32 = 0x2001_0000; // 64 KiB
 const SCB_AIRCR: *mut u32 = 0xE000_ED0C as *mut u32;
 const AIRCR_VECTKEY_SYSRESETREQ: u32 = 0x05FA_0004;
 
-/// Puya PY32 `BootTargetProvider` implementation.
+/// Puya PY32 bootloader-layout wrapper.
 pub struct Py32BootTarget {
     target: BootTarget,
 }
@@ -30,8 +30,9 @@ impl Py32BootTarget {
     }
 }
 
-impl BootTargetProvider for Py32BootTarget {
-    fn boot_target(&self) -> BootTarget {
+impl Py32BootTarget {
+    /// The wrapped [`BootTarget`] (presence/layout queries).
+    pub fn boot_target(&self) -> BootTarget {
         self.target
     }
 }

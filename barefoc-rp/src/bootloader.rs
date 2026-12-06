@@ -1,7 +1,7 @@
 //! BareBoot handsfree re-entry for RP2040 / RP2350 (Cortex-M0+ / Cortex-M33).
 
-use barefoc_core::boot::{BootTarget, REQUEST_BOOTLOADER};
-use barefoc_core::traits::bootloader::{BootTargetProvider, BootloaderHandoff};
+use bareboot_helper::{BootTarget, REQUEST_BOOTLOADER};
+use bareboot_helper::BootloaderHandoff;
 
 /// Default RP2350 XIP flash base.
 pub const RP_FLASH_BASE: u32 = 0x1000_0000;
@@ -15,7 +15,7 @@ pub const RP2040_SRAM_TOP: u32 = 0x2004_2000;
 const SCB_AIRCR: *mut u32 = 0xE000_ED0C as *mut u32;
 const AIRCR_VECTKEY_SYSRESETREQ: u32 = 0x05FA_0004;
 
-/// RP2040 / RP2350 `BootTargetProvider` implementation.
+/// RP2040 / RP2350 bootloader-layout wrapper.
 pub struct RpBootTarget {
     target: BootTarget,
 }
@@ -40,8 +40,9 @@ impl RpBootTarget {
     }
 }
 
-impl BootTargetProvider for RpBootTarget {
-    fn boot_target(&self) -> BootTarget {
+impl RpBootTarget {
+    /// The wrapped [`BootTarget`] (presence/layout queries).
+    pub fn boot_target(&self) -> BootTarget {
         self.target
     }
 }

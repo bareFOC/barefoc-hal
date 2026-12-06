@@ -105,7 +105,7 @@
 //! ```
 
 #[cfg(feature = "bareboot")]
-use barefoc_core::boot::BootTarget;
+use bareboot_helper::BootTarget;
 use barefoc_multibus::transport::{RegServer, TargetTransport};
 use embassy_stm32::i2c::{self, I2c, Master, MultiMaster, SlaveAddrConfig, SlaveCommandKind};
 use embassy_stm32::mode::Blocking;
@@ -515,10 +515,10 @@ pub(crate) fn validate_address(addr7: u8) -> Result<(), Error> {
 /// this invokes `enter_bareboot` directly, preempting cooperative application tasks.
 #[cfg(feature = "bareboot")]
 pub fn i2c_isr_strobe_hook(frame: &[u8], target: BootTarget) -> bool {
-    if barefoc_core::boot::trigger_i2c(frame)
-        || (frame.len() >= 2 && frame[0] == 0x63 && frame[1] == barefoc_core::boot::I2C_CMD_ENTER_BOOTLOADER)
-        || (frame.len() >= 3 && frame[0] == 0x00 && frame[1] == 0x63 && frame[2] == barefoc_core::boot::I2C_CMD_ENTER_BOOTLOADER)
-        || (frame.len() >= 3 && frame[0] == 0x01 && frame[1] == 0x23 && frame[2] == barefoc_core::boot::I2C_CMD_ENTER_BOOTLOADER)
+    if bareboot_helper::trigger_i2c(frame)
+        || (frame.len() >= 2 && frame[0] == 0x63 && frame[1] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
+        || (frame.len() >= 3 && frame[0] == 0x00 && frame[1] == 0x63 && frame[2] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
+        || (frame.len() >= 3 && frame[0] == 0x01 && frame[1] == 0x23 && frame[2] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
     {
         crate::bootloader::enter_bareboot(target);
     }
@@ -529,8 +529,8 @@ pub fn i2c_isr_strobe_hook(frame: &[u8], target: BootTarget) -> bool {
 #[cfg(feature = "bareboot")]
 pub fn i3c_isr_strobe_hook(byte_or_ccc: u8, defining: Option<u8>, target: BootTarget) -> bool {
     let triggered = match defining {
-        Some(def) => barefoc_core::boot::trigger_i3c_ccc(byte_or_ccc, def),
-        None => barefoc_core::boot::trigger_i3c_byte(byte_or_ccc),
+        Some(def) => bareboot_helper::trigger_i3c_ccc(byte_or_ccc, def),
+        None => bareboot_helper::trigger_i3c_byte(byte_or_ccc),
     };
     if triggered {
         crate::bootloader::enter_bareboot(target);

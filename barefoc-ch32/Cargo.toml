@@ -9,6 +9,7 @@ description = "Official CH32 (WCH RISC-V) hardware abstraction bridges for baref
 
 [dependencies]
 barefoc-core = { path = "../../barefoc-core", default-features = false }
+bareboot-helper = { path = "../../bareboot-helper", optional = true }
 embedded-hal = { workspace = true }
 libm = { workspace = true }
 
@@ -23,7 +24,7 @@ ch32-hal = { path = "../../ref/ch32-hal", optional = true, default-features = fa
 [features]
 default = []
 # BareBoot handsfree entry (RISC-V CSR disable + PFIC reset). Default off.
-bareboot = ["barefoc-core/boot"]
+bareboot = ["dep:bareboot-helper"]
 ch32-hal = ["dep:ch32-hal"]
 embassy-time = ["dep:embassy-time"]
 adc-v3 = []

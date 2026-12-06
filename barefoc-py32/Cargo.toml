@@ -9,6 +9,7 @@ description = "Official Puya PY32 (PY32F072 / PY32F403) hardware abstraction bri
 
 [dependencies]
 barefoc-core = { path = "../../barefoc-core", default-features = false }
+bareboot-helper = { path = "../../bareboot-helper", optional = true }
 embedded-hal = { workspace = true }
 libm = { workspace = true }
 cortex-m = "0.7"
@@ -19,7 +20,7 @@ defmt = { workspace = true, optional = true }
 default = []
 py32f072 = []
 py32f403 = []
-bareboot = ["barefoc-core/boot"]
+bareboot = ["dep:bareboot-helper"]
 embassy-time = ["dep:embassy-time"]
 defmt = ["dep:defmt"]
 

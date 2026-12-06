@@ -11,7 +11,7 @@
 //! Contract source: `openspec/changes/hal-portability-traits` (Requirement:
 //! Hardware-Agnostic `MultiBusTarget` Trait).
 
-use barefoc_core::boot::BootTarget;
+use bareboot_helper::BootTarget;
 use barefoc_core::ControlTable;
 use barefoc_multibus::{BusServiceOutcome, MultiBusTarget};
 

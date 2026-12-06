@@ -1,6 +1,6 @@
 //! STM32H5 BareBoot Katapult hands-free bootloader handoff driver.
 
-use barefoc_core::traits::bootloader::BootloaderHandoff;
+use bareboot_helper::BootloaderHandoff;
 use crate::bootloader::{default_target, enter_bareboot};
 
 /// STM32H5 bootloader hand-off driver implementing [`BootloaderHandoff`].
@@ -37,6 +37,14 @@ impl BootloaderHandoff for Stm32H5Bootloader {
             hook();
         }
         enter_bareboot(default_target())
+    }
+
+    fn enter_bootloader_checked(&mut self) -> Result<(), bareboot_helper::NotPresent> {
+        if let Some(hook) = self.disarm_hook {
+            hook();
+        }
+        crate::bootloader::request_bootloader_checked(default_target())
+            .map_err(|_| bareboot_helper::NotPresent)
     }
 
     fn set_active_bus(&mut self, bus_type: u8, node_id: u8) {
