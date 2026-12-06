@@ -72,6 +72,9 @@ pub struct LowSideFocConfig {
     pub r_ds_on_tempco_per_c: f32,
     /// Junction temperature in Celsius used for live `R_DS(on)` scaling.
     pub junction_temp_c: f32,
+    /// Trigger the regular (`COMMON`/`PH_A/B/C`) group on `TIM1_TRGO2 = CompareOc4`
+    /// (strict V7) instead of `Update`. Default `false` preserves the legacy path.
+    pub regular_trigger_v7: bool,
 }
 
 impl Default for LowSideFocConfig {
@@ -88,6 +91,7 @@ impl Default for LowSideFocConfig {
             r_ds_on_ls_ohm: 0.021,
             r_ds_on_tempco_per_c: 0.0039,
             junction_temp_c: 25.0,
+            regular_trigger_v7: false,
         }
     }
 }
@@ -103,6 +107,12 @@ pub struct LowSideFocSample {
     pub v_bus: f32,
     /// Current in the rotating floating phase (Amps), for CSA-gated demag arming.
     pub i_float_a: f32,
+    /// Scaled virtual-neutral `COMMON` voltage $V_{cm}$ in Volts (BEMF reference).
+    pub common_v: f32,
+    /// Scaled phase terminal voltages $[V_a, V_b, V_c]$ in Volts (BEMF source).
+    pub ph_v: [f32; 3],
+    /// Scaled floating-phase terminal voltage in Volts (the phase just de-energized).
+    pub ph_float_v: f32,
 }
 
 /// Non-blocking `TIM1` dual-trigger `ADC1` sampler for Option A and Option B1/B2.
@@ -313,9 +323,14 @@ impl Stm32LowSideFocAdc {
                 });
             }
             SampleProfile::LowSideFoc => {
+                let mms2 = if self.config.regular_trigger_v7 {
+                    pac::timer::vals::Mms2::CompareOc4 // strict V7 regular frame
+                } else {
+                    pac::timer::vals::Mms2::Update
+                };
                 pac::TIM1.cr2().modify(|w| {
                     w.set_mms(pac::timer::vals::Mms::CompareOc4); // TRGO strictly at V0 (CNT == ARR-2)
-                    w.set_mms2(pac::timer::vals::Mms2::Update); // TRGO2 for regular Vbus/PH_x
+                    w.set_mms2(mms2); // TRGO2 for regular Vbus/PH_x
                 });
             }
         }
@@ -418,10 +433,15 @@ impl Stm32LowSideFocAdc {
         let i_alpha = ia;
         let i_beta = (ia + 2.0 * ib) * 0.577_350_26;
 
-        let (v_bus, i_float_a) = match self.profile {
+        let (v_bus, i_float, common_v, ph_v, ph_float_v) = match self.profile {
             SampleProfile::LowSideFoc => {
                 let frame = self.regular_raw.get();
                 let common_v = self.raw_to_volts(frame[0]);
+                let ph_v = [
+                    self.raw_to_volts(frame[1]),
+                    self.raw_to_volts(frame[2]),
+                    self.raw_to_volts(frame[3]),
+                ];
                 let ph_max = frame[1..REGULAR_SLOTS]
                     .iter()
                     .copied()
@@ -438,9 +458,14 @@ impl Stm32LowSideFocAdc {
                 };
                 let idx = (self.injected_phx.get() % 3) as usize;
                 let i_float = [ia, ib, ic][idx];
-                (v_bus, i_float)
+                // Injected JDR4 samples the rotating floating phase terminal directly.
+                let ph_float_v = self.raw_to_volts(raw_phx as u16);
+                (v_bus, i_float, common_v, ph_v, ph_float_v)
             }
-            SampleProfile::BemfTerminal => (self.raw_to_volts(raw_phx as u16), 0.0),
+            SampleProfile::BemfTerminal => {
+                let ph_float_v = self.raw_to_volts(raw_phx as u16);
+                (ph_float_v, 0.0, 0.0, [0.0; 3], ph_float_v)
+            }
         };
 
         // Advance the rotating floating phase for the next injected frame.
@@ -452,7 +477,10 @@ impl Stm32LowSideFocAdc {
             i_abc: (ia, ib, ic),
             i_ab: (i_alpha, i_beta),
             v_bus,
-            i_float_a,
+            i_float_a: i_float,
+            common_v,
+            ph_v,
+            ph_float_v,
         })
     }
 
@@ -482,6 +510,9 @@ impl LowSideFocSampler for Stm32LowSideFocAdc {
         self.poll_sample().map(|s| LowSideFocSampleData {
             i_ab: s.i_ab,
             v_bus: s.v_bus,
+            common_v: s.common_v,
+            ph_v: s.ph_v,
+            ph_float_v: s.ph_float_v,
         })
     }
 

@@ -377,7 +377,19 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     pub fn service_once<R: I2cTargetRegs>(&mut self) -> Result<ServiceOutcome, Error> {
         // Idle probe: the ADDR flag is set while the master is matched and the
         // bus stretched; reading it is side-effect-free and does not clear it.
-        if !R::target_regs().isr().read().addr() {
+        let isr = R::target_regs().isr().read();
+        if !isr.addr() {
+            // Latched bus-error flags (BERR/ARLO/OVR/PECERR/TIMEOUT) must be
+            // cleared even when no address match is pending: with ERRIE armed
+            // they re-trigger I2C_EV/I2C_ER forever (the loop breaks on Idle
+            // without ever consuming them), starving every lower-priority
+            // context until the watchdog resets the chip — observed on
+            // hardware after a bootloader->app takeover glitch latched BERR.
+            // Clear via ICR only when ADDR is not also pending, so a real
+            // match in flight is never discarded.
+            if isr.berr() || isr.arlo() || isr.ovr() || isr.pecerr() || isr.timeout() {
+                R::target_regs().icr().write(|w| w.0 = 0xFFFF_FFFF);
+            }
             return Ok(ServiceOutcome::Idle);
         }
 
