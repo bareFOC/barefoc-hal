@@ -119,7 +119,7 @@ pub use driver_6pwm::Stm32BldcDriver6Pwm;
 pub use foc_config::FocConfig;
 
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32g4"))]
-pub use cordic::Stm32G4Cordic;
+pub use cordic::{Stm32Cordic, Stm32G4Cordic};
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32g4"))]
 pub use opamp::Stm32G4OpAmp;
 
