@@ -44,12 +44,12 @@ use crate::uid::Stm32Uid;
 /// [`BootTarget`] when the board uses a different layout.
 pub const DEFAULT_FLASH_BASE: u32 = 0x0800_0000;
 /// Default application base (STM32H503 application is linked at 0x08004000).
-pub const DEFAULT_APP_BASE: u32 = 0x0800_4000;
+pub const DEFAULT_APP_BASE: u32 = 0x0800_6000;
 /// Default top of SRAM (STM32H503: 32 KiB at 0x20000000).
 pub const DEFAULT_SRAM_TOP: u32 = 0x2000_8000;
 
 /// Address of the 16-byte CRC32-protected `BootLoopGuard` in `.uninit` SRAM (`0x2000_7FD0..0x2000_7FE0`).
-pub const BOOT_LOOP_GUARD_ADDR: usize = 0x2000_7FD0;
+pub const BOOT_LOOP_GUARD_ADDR: usize = DEFAULT_SRAM_TOP as usize - 48;
 
 /// Magic identifier for [`BootLoopGuard`] (`"BBLP"`).
 pub const BOOT_LOOP_MAGIC: u32 = 0x4242_4C50;
@@ -120,7 +120,7 @@ impl bareboot_helper::BootGuard for Stm32Watchdog {
 /// Address of the uninitialized SRAM mailbox across warm resets on STM32H503.
 ///
 /// Spans `0x2000_7FE0..0x2000_8000` (32 bytes at the top of 32 KiB SRAM).
-pub const SOFT_RESET_MAILBOX_ADDR: usize = 0x2000_7FE0;
+pub const SOFT_RESET_MAILBOX_ADDR: usize = DEFAULT_SRAM_TOP as usize - 32;
 
 /// Cross-reset mailbox type — single source of truth is
 /// `bareboot-protocol::SoftResetMailbox` (32-byte repr(C), CRC32-IEEE,
