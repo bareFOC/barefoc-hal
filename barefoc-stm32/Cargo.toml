@@ -21,6 +21,9 @@ defmt = { workspace = true, optional = true }
 # build is a microcontroller address-bus host, so the host-only `std` default
 # feature stays off for target builds.
 barefoc-multibus = { path = "../../barefoc-comms/barefoc-multibus", optional = true, default-features = false }
+# Zero-dependency foundation primitives (CRC32, SoftResetMailbox/boot traits,
+# UART Multibus envelope) shared with BareBoot via bare-commons.
+bare-commons = { path = "../../bare-commons" }
 # Single source of truth for the BareBoot wire/mailbox format (Katapult-compatible).
 bareboot-helper = { path = "../../bareboot-helper", optional = true }
 tmag-rs = { path = "../../barefoc-drivers/tmag-rs", optional = true, default-features = false, features = ["barefoc"] }

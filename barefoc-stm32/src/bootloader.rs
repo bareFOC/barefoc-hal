@@ -123,7 +123,7 @@ impl bareboot_helper::BootGuard for Stm32Watchdog {
 pub const SOFT_RESET_MAILBOX_ADDR: usize = DEFAULT_SRAM_TOP as usize - 32;
 
 /// Cross-reset mailbox type — single source of truth is
-/// `bareboot-protocol::SoftResetMailbox` (32-byte repr(C), CRC32-IEEE,
+/// `bare_commons::boot::SoftResetMailbox` (32-byte repr(C), CRC32-IEEE,
 /// `BUS_TYPE_*` encoding: I2C=0, I3C=1, CAN=2, UART=3, USB=4). Re-exported
 /// here so existing `barefoc_stm32::bootloader::SoftResetMailbox` paths
 /// keep working against the one canonical definition.
@@ -201,17 +201,11 @@ pub fn derive_uid_node_id(uid: &Stm32Uid) -> u8 {
 }
 
 /// Standard IEEE 802.3 CRC32 calculation of `data`.
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
+///
+/// Canonical implementation in `bare_commons::crc::crc32_ieee`
+/// (extract-bare-commons), re-exported here so existing
+/// `barefoc_stm32::bootloader::crc32_ieee` paths keep working.
+pub use bare_commons::crc::crc32_ieee;
 
 static mut ACTIVE_DYNAMIC_NODE_ID: Option<u8> = None;
 static mut ACTIVE_BUS_TYPE: u8 = 0;

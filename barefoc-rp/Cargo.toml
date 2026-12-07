@@ -10,6 +10,7 @@ description = "Official Raspberry Pi RP2040 / RP2350 hardware abstraction bridge
 [dependencies]
 barefoc-core = { path = "../../barefoc-core", default-features = false }
 bareboot-helper = { path = "../../bareboot-helper", optional = true }
+bare-commons = { path = "../../bare-commons" }
 embedded-hal = { workspace = true }
 libm = { workspace = true }
 cortex-m = "0.7"

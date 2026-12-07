@@ -3,6 +3,7 @@
 use barefoc_core::control_table::{
     ControlTable, EEPROM_AREA_SIZE, REG_HARDWARE_ERROR_STATUS,
 };
+use bare_commons::crc::crc32_ieee;
 use barefoc_core::traits::storage::{BlobStorage, ConfigStorage};
 
 /// RP2040 / RP2350 flash sector size (4 KiB).
@@ -101,18 +102,6 @@ impl<B: RpFlashBackend> RpConfigStorage<B> {
             sector_offset,
         }
     }
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 impl<B: RpFlashBackend> ConfigStorage for RpConfigStorage<B> {
