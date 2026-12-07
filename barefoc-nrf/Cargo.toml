@@ -1,0 +1,46 @@
+[package]
+name = "barefoc-nrf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Nordic Semiconductor nRF52840 hardware abstraction bridges for barefoc."
+
+[dependencies]
+barefoc-core = { path = "../../barefoc-core", default-features = false }
+bareboot-helper = { path = "../../bareboot-helper", optional = true }
+embedded-hal = { workspace = true }
+embedded-storage = "0.3"
+libm = { workspace = true }
+cortex-m = "0.7"
+defmt = { workspace = true, optional = true }
+embassy-time = { version = "0.5.1", optional = true }
+# NOTE: no `time` / `time-driver-*` features here — the RTC1 time driver is
+# installed by the platform crate's `embassy_nrf::init` (bareFOC / bareBoot
+# enable `time-driver-rtc1` on their own embassy-nrf dependency; features
+# union), and the `time` feature's embassy-time-queue-utils 0.1 would
+# conflict (native-library `links`) with the git embassy-stm32 queue-utils
+# 0.3 in umbrella firmware graphs. Crates.io embassy-nrf 0.5 is used
+# deliberately so the barefoc-hal workspace resolves a single driver line.
+embassy-nrf = { version = "0.5", features = ["nrf52840"], default-features = false, optional = true }
+
+[features]
+default = []
+# STM32-style feature name kept parallel with barefoc-rp/barefoc-py32:
+# enables the embassy-nrf-backed hardware paths (NVMC backend, SAADC,
+# center-aligned SimplePwm config helper) plus the embassy-time clock.
+# NOTE: `embassy-time` is deliberately NOT enabled by `nrf52840`: the
+# registry embassy-time-driver would conflict (`links`) with the git
+# embassy-time-driver in bareFOC firmware graphs. Firmware crates use
+# their own embassy-time (bareFOC `hal::EmbassyClock`); the HAL clock's
+# embassy-time backing is opt-in via the standalone `embassy-time` feature
+# for barefoc-hal-workspace consumers.
+nrf52840 = ["dep:embassy-nrf"]
+embassy-nrf = ["nrf52840"]
+embassy-time = ["dep:embassy-time"]
+bareboot = ["dep:bareboot-helper"]
+defmt = ["dep:defmt"]
+
+[lints.rust]
+unsafe_code = "allow"
