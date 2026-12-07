@@ -110,6 +110,10 @@ impl KinematicsFlashConfig {
         buf[0] = cfg.coupling_mask;
         buf[1..5].copy_from_slice(&cfg.sensor_map);
         // buf[5] is intentionally reserved (zero) to keep later offsets stable.
+        // NOTE: the ADRC outer-loop fields (outer_controller_*/adrc_*) are
+        // intentionally not persisted in this v2 layout — no contiguous
+        // span remains (34 bytes needed, 8-byte tail free); they are
+        // carried by the runtime INI profile / registers instead.
         buf[6] = cfg.transmission_type;
         buf[7] = cfg.outer_downsample;
         buf[8..12].copy_from_slice(&cfg.gear_ratio.to_le_bytes());
@@ -205,6 +209,14 @@ impl KinematicsFlashConfig {
                 lut_table,
                 outer_pid_alpha,
                 outer_pid_beta,
+                // The v2 flash layout predates the ADRC outer-loop fields
+                // (no contiguous span remains in the 288-byte area); they
+                // repopulate from the runtime profile / registers at boot
+                // (DEFAULT_ADRC_* staging, PID selected).
+                outer_controller_alpha: 0,
+                outer_controller_beta: 0,
+                adrc_alpha: [15.0, 60.0, 1.0, 50.0],
+                adrc_beta: [15.0, 60.0, 1.0, 50.0],
                 boundary_enabled: buf[180] != 0,
                 homing_mode: buf[181],
                 boundary_center: [read_f32(184), read_f32(188)],
