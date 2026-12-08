@@ -148,7 +148,7 @@ pub fn mailbox_is_valid(mb: &SoftResetMailbox) -> bool {
 /// policy); see `bareboot_helper::BareBootHelper`.
 pub use bareboot_helper::{
     BareBootHelper, NotPresent, BUS_TYPE_CAN, BUS_TYPE_I2C, BUS_TYPE_I3C, BUS_TYPE_UART,
-    BUS_TYPE_USB,
+    BUS_TYPE_UART_MULTIBUS, BUS_TYPE_USB,
 };
 
 /// Read the uninitialized SRAM soft-reset mailbox at [`SOFT_RESET_MAILBOX_ADDR`].

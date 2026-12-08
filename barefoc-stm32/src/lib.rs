@@ -53,6 +53,21 @@ pub mod bus_target_i2c;
 pub mod bus_target_i3c;
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "multibus"))]
 pub mod bus_target_spi;
+#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "bareboot"))]
+pub mod bus_target_uart;
+#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "uart-multibus"))]
+pub mod bus_target_uart_multibus;
+
+// STM32H503 either/or bus-target linking (uart-multibus-transport D-F): the
+// app image fills the 90,112 B slot, so `bus_target_i2c` (`multibus`) and
+// `Stm32UartMultibusTarget` (`uart-multibus`) must never be co-linked on
+// STM32H503 board profiles until the FishyServo flash trims land.
+#[cfg(all(feature = "stm32h503kb", feature = "multibus", feature = "uart-multibus"))]
+compile_error!(
+    "STM32H503: select exactly one bus target per board profile - either \
+     `multibus` (bus_target_i2c) or `uart-multibus` (Stm32UartMultibusTarget), \
+     never both (app slot is full; uart-multibus-transport D-F)"
+);
 
 /// Hardware-agnostic trait implementations (`MultiBusTarget`) for the H5 bus targets.
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "multibus"))]

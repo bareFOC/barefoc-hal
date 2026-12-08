@@ -45,28 +45,41 @@
 //!
 //! # Concurrency contract (design D4, as implemented)
 //!
-//! With the embassy **blocking** listen API there is no ISR buffering layer at
-//! all: the event loop runs in **application task context**, and the I2C
-//! hardware clock-stretches the bus (SBC mode, `NOSTRETCH = 0` configured by
-//! `into_slave_multimaster`) to cover the server's response latency while the
-//! task drains bytes into the register server. The register map is therefore
-//! never touched from ISR context — the D4 invariant holds by construction.
-//! (The katapult-style IRQ ring buffer + event-flag design is *not* required
-//! for the blocking-first adapters; it would only reappear if the event loop
-//! were moved into IRQ context, e.g. around the async `listen()`.)
+//! The slave runs **no-stretch** (`CR1.NOSTRETCH = 1`, set via PAC in
+//! [`Stm32I2cTarget::new`] because embassy's `into_slave_multimaster`
+//! hardcodes `set_nostretch(false)` and `SlaveAddrConfig` has no knob):
+//! if the application cannot service a transfer in time (e.g. during a
+//! sensor scan) the peripheral NAKs promptly instead of holding SCL low, so
+//! peer nodes on the shared bus remain unaffected.
+//!
+//! Bench evidence (2026-12-08) proved the NOSTRETCH bit alone breaks the
+//! embassy *blocking* listen/respond path (it polls RXDR/TXDR directly and
+//! is starved by application critical sections at 400 kHz–1 MHz), so byte
+//! movement is owned by an **IRQ pump**: [`Stm32I2cTarget::pump_isr`] drains
+//! RXDR into a ring and refills TXDR from a staging ring (0xFF pad when
+//! staging empties, matching the old filler semantics), and
+//! [`Stm32I2cTarget::service_once`] consumes STOPF/repeated-START-delimited
+//! ring frames and queues read prefills into staging. Embassy remains the
+//! owner of peripheral init/address configuration only; its blocking
+//! listen/respond calls are **not** used on the pump path (they would race
+//! the ISR). ADDR/STOPF/error flags stay owned by `service_once` via ICR —
+//! the pump never clears them. The register map is still only touched from
+//! the single application/ISR service context (D4): the pump moves bytes,
+//! it never interprets them.
 //!
 //! # Read prefill policy
 //!
 //! On a read command the adapter prefills the response with
 //! `min(READ_WINDOW, extent − latched pointer)` bytes (default window `32`)
-//! before releasing the clock stretch and letting the hardware clock the
-//! reply; the master then controls how many bytes it actually takes via its
+//! before letting the hardware clock the reply (no-stretch: the prefill
+//! happens before the transfer is released); the master then controls how many bytes it actually takes via its
 //! final NACK. Upstream `SLAVE_READ_FILLER` semantics cover both directions:
 //!
 //! - a **short master** (reads fewer bytes than were prefetched) is detected
-//!   via `SendStatus::LeftoverBytes(n)`; the surplus was already streamed off
-//!   the server's read window, so the adapter re-latches the register pointer
-//!   to `start + bytes_actually_delivered` (pointer-only phase, no register
+//!   when the pump finalizes the read phase at STOPF/NACKF (or a superseding
+//!   repeated START): the surplus was already streamed off the server's read
+//!   window, so the adapter re-latches the register pointer to
+//!   `start + bytes_actually_delivered` (pointer-only phase, no register
 //!   state moves) and the *next* read transaction continues the stream at the
 //!   exact byte where this one ended;
 //! - a **long master** (reads past the prefetched window) under-runs the
@@ -76,8 +89,8 @@
 //!
 //! # Rejected writes (NAK-cover behavior)
 //!
-//! Embassy's blocking slave `respond()` primitives have no server-level NACK
-//! support, so a write phase the server rejects (`Unmapped`, `ReadOnly`) is
+//! The pump has no server-level NACK support either, so a write phase the
+//! server rejects (`Unmapped`, `ReadOnly`) is
 //! **consumed and ignored on the wire** — no register byte moves (`RegMap`
 //! whole-phase validation guarantees this). The rejection stays visible to
 //! the application through [`ServiceOutcome::WriteRejected`] and is logged via
@@ -94,8 +107,8 @@
 //! loop {
 //!     // Application duty cycle first: publish telemetry, step the motor loop.
 //!     target.server_mut().map_mut().set(REG_PRESENT_OUT_POS, &pos).ok();
-//!     // One bus event; immediate when the bus is idle, clock-stretch-bounded
-//!     // while a transaction is on the wire.
+//!     // One bus event; immediate when the bus is idle, otherwise serviced
+//!     // while a transaction is on the wire (no-stretch).
 //!     match target.service_once::<I2C1>() {
 //!         Ok(ServiceOutcome::WriteRejected { .. }) => {} // logged above the fold
 //!         Ok(_) => {}
@@ -107,7 +120,7 @@
 #[cfg(feature = "bareboot")]
 use bareboot_helper::BootTarget;
 use barefoc_multibus::transport::{RegServer, TargetTransport};
-use embassy_stm32::i2c::{self, I2c, Master, MultiMaster, SlaveAddrConfig, SlaveCommandKind};
+use embassy_stm32::i2c::{self, I2c, Master, MultiMaster, SlaveAddrConfig};
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::pac;
 
@@ -115,6 +128,13 @@ use embassy_stm32::pac;
 const WRITE_BUF_LEN: usize = 64;
 /// Default read-prefill window in bytes (bounded by the map extent as well).
 pub const READ_WINDOW: usize = 32;
+/// IRQ pump RX ring capacity (one slot spent on full/empty discrimination).
+/// Sized to hold several maximal write frames plus strobes while the
+/// application task is busy; the register server only ever consumes the
+/// first [`WRITE_BUF_LEN`] bytes of a frame.
+const PUMP_RX_CAP: usize = 256;
+/// IRQ pump TX staging capacity (read prefills are ≤ [`READ_WINDOW`]).
+const PUMP_TX_CAP: usize = 128;
 
 /// Callback invoked with the raw bytes of every received write frame, *before*
 /// [`TargetTransport::on_write`] interprets the first byte as a register pointer.
@@ -228,11 +248,59 @@ macro_rules! impl_i2c_target_regs {
 impl_i2c_target_regs!(I2C1);
 impl_i2c_target_regs!(I2C2);
 
+/// Apply the pump CR1 configuration: `PE | NOSTRETCH | ADDRIE | TXIE |
+/// RXIE | STOPIE | ERRIE` with **SBC clear**, sequenced as
+/// `PE = 0 → set bits → PE = 1` mirroring embassy's own `init_slave` enable
+/// sequence. Embassy's `into_slave_multimaster` hardcodes
+/// `set_nostretch(false)` and `SlaveAddrConfig` has no knob, so this PAC
+/// write is the no-stretch configuration. Callers must invoke it only while
+/// the bus is idle (no address match / BUSY) — at construction the
+/// peripheral has just been enabled by embassy and no interrupt is armed
+/// yet; the idle re-apply in `service_once` and the runner's post-reset
+/// rearm rely on the same gate.
+///
+/// SBC rationale: slave byte control only has meaning when firmware
+/// programs `CR2.NBYTES` (embassy's `slave_start` pattern — the path the
+/// pump replaces). The pump ignores NBYTES entirely and must reproduce the
+/// bench-proven PE-only polled timing (SBC=0, NBYTES=0, RXNE/TXIS per
+/// byte); with SBC=1 and NBYTES=0 the peripheral can stretch after every
+/// byte, which is one of the shapes bench-proven dead on the polled path.
+fn apply_no_stretch<R: I2cTargetRegs>() {
+    let regs = R::target_regs();
+    regs.cr1().modify(|w| w.set_pe(false));
+    regs.cr1().modify(|w| {
+        w.set_nostretch(true);
+        w.set_sbc(false);
+        w.set_addrie(true);
+        w.set_txie(true);
+        w.set_rxie(true);
+        w.set_stopie(true);
+        w.set_errie(true);
+        w.set_pe(true);
+    });
+}
+
+/// Flush a stale TXDR preload (STM32H5 quirk: write 1 to TXE in ISR).
+fn flush_hw_txdr<R: I2cTargetRegs>() {
+    R::target_regs().isr().write(|w| w.set_txe(true));
+}
+
+/// Pump transaction phase tracked by `service_once` (the pump ISR itself is
+/// phase-blind: it only moves bytes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PumpPhase {
+    /// No transaction in flight.
+    Idle,
+    /// ADDR(write) consumed; ring bytes accumulate until STOPF or the next
+    /// ADDR (repeated START) completes the frame.
+    WriteInFlight,
+}
+
 /// Blocking-first STM32H5 I2C target adapter around the register-pointer
 /// server.
 ///
-/// Owns the embassy `I2c` driver in slave/multimaster mode (clock stretching
-/// on, SBC mode on) and a [`RegServer`] by value; the application task
+/// Owns the embassy `I2c` driver in slave/multimaster mode (no-stretch,
+/// SBC mode on) and a [`RegServer`] by value; the application task
 /// interleaves duty-cycle work with [`Stm32I2cTarget::service_once`] calls and
 /// publishes telemetry between them via [`Stm32I2cTarget::server_mut`]
 /// (design D4: the table is only touched from the single application task).
@@ -245,8 +313,36 @@ pub struct Stm32I2cTarget<'d, C, const CAP: usize, const MAX_ENTRIES: usize> {
     i2c: I2c<'d, Blocking, MultiMaster>,
     server: RegServer<C, CAP, MAX_ENTRIES>,
     write_buf: [u8; WRITE_BUF_LEN],
+    pending_write_len: usize,
     read_buf: [u8; READ_WINDOW],
     addr7: u8,
+    /// IRQ pump RX ring (ISR producer, `service_once` consumer).
+    rx_ring: [u8; PUMP_RX_CAP],
+    rx_head: usize,
+    rx_tail: usize,
+    /// IRQ pump TX staging ring (`service_once` producer, ISR consumer).
+    tx_ring: [u8; PUMP_TX_CAP],
+    tx_head: usize,
+    tx_tail: usize,
+    /// Arming flag for [`Stm32I2cTarget::pump_isr`]: cleared by
+    /// `rearm_pump`'s callers around peripheral resets; set once the pump
+    /// CR1 configuration is in place.
+    pump_active: bool,
+    phase: PumpPhase,
+    /// A read prefill is staged and being clocked out by the master.
+    tx_active: bool,
+    /// Prefill length of the in-flight read (see read prefill policy).
+    tx_requested: usize,
+    /// Register pointer latched at prefill time (short-master re-latch base).
+    tx_ptr: usize,
+    /// Map extent captured at prefill time (re-latch bound).
+    tx_extent: usize,
+    /// Staged bytes the ISR has moved into TXDR for the in-flight read;
+    /// the delivered count at finalization clamps this to `tx_requested`.
+    tx_sent: usize,
+    /// Set by `prefill_read` after preloading TXDR + `tx_ring`, cleared when
+    /// `ADDR(Read)` claims the prefill or `pump_isr` begins popping bytes.
+    tx_fresh: bool,
     /// Optional raw-frame observer invoked before the register server sees a
     /// write frame (see [`WriteFrameHook`]).
     write_hook: Option<WriteFrameHook>,
@@ -261,26 +357,50 @@ pub struct Stm32I2cTarget<'d, C, const CAP: usize, const MAX_ENTRIES: usize> {
 
 impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CAP, MAX_ENTRIES> {
     /// Binds the (already master-initialized) I2C driver to the target address,
-    /// switching it into slave/multimaster mode with clock stretching.
+    /// switching it into slave/multimaster mode **no-stretch**.
     ///
     /// `addr7` is validated against the reserved I2C/I3C address space *before*
     /// any bus state changes (spec: *Address Validation for Manual
     /// Assignment*); the general-call address is always disabled. The
-    /// peripheral instance `R` is only needed by the [`service_once`] idle
-    /// probe ([`Stm32I2cTarget::service_once`]).
-    pub fn new(
+    /// peripheral instance `R` identifies the PAC register block used to set
+    /// `CR1.NOSTRETCH` (and by [`Stm32I2cTarget::service_once`]'s idle probe):
+    /// embassy's `into_slave_multimaster` hardcodes `set_nostretch(false)`
+    /// and its `SlaveAddrConfig` exposes no no-stretch knob, so the bit is
+    /// set via PAC here, sequenced `PE = 0 → NOSTRETCH/SBC → PE = 1` before
+    /// this constructor returns (i.e. before the caller enables the I2C
+    /// event/error interrupts), so it cannot race peripheral enable or a
+    /// live transaction.
+    pub fn new<R: I2cTargetRegs>(
         i2c: I2c<'d, Blocking, Master>,
         addr7: u8,
         server: RegServer<C, CAP, MAX_ENTRIES>,
     ) -> Result<Self, Error> {
         validate_address(addr7)?;
         let i2c = i2c.into_slave_multimaster(SlaveAddrConfig::basic(addr7));
+        apply_no_stretch::<R>();
         Ok(Self {
             i2c,
             server,
             write_buf: [0u8; WRITE_BUF_LEN],
+            pending_write_len: 0,
             read_buf: [0u8; READ_WINDOW],
             addr7,
+            rx_ring: [0u8; PUMP_RX_CAP],
+            rx_head: 0,
+            rx_tail: 0,
+            tx_ring: [0u8; PUMP_TX_CAP],
+            tx_head: 0,
+            tx_tail: 0,
+            // `apply_no_stretch` above already installed the pump CR1
+            // (interrupt enables included), so the pump is live on return.
+            pump_active: true,
+            phase: PumpPhase::Idle,
+            tx_active: false,
+            tx_requested: 0,
+            tx_ptr: 0,
+            tx_extent: 0,
+            tx_sent: 0,
+            tx_fresh: false,
             write_hook: None,
             write_hook_ctx: None,
             #[cfg(feature = "bareboot")]
@@ -346,15 +466,357 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
         &mut self.server
     }
 
-    /// `true` when a master address match is currently pending: the bus is
-    /// clock-stretched waiting for the event loop to respond.
+    /// Number of unconsumed RX bytes buffered in the IRQ pump ring.
+    pub fn rx_buffered(&self) -> usize {
+        (self.rx_head + PUMP_RX_CAP - self.rx_tail) % PUMP_RX_CAP
+    }
+
+    /// `true` when the pump is currently mid-write-frame (`WriteInFlight`).
+    pub fn in_write_phase(&self) -> bool {
+        self.phase == PumpPhase::WriteInFlight
+    }
+
+    /// `true` when a master transaction is in flight: ADDR pending, or the
+    /// pump is tracking a write phase / staged read. (The pump clears ADDRF
+    /// as soon as `service_once` consumes the match, so the flag alone
+    /// under-reports in-flight state.)
     pub fn match_pending<R: I2cTargetRegs>(&self) -> bool {
         let _ = &self.i2c;
         R::target_regs().isr().read().addr()
+            || self.phase != PumpPhase::Idle
+            || self.tx_active
     }
 
-    /// Services exactly one bus event, blocking only while a transaction is
-    /// actually on the wire (clock stretching covers the response latency).
+    fn pump_reset(&mut self) {
+        self.rx_head = 0;
+        self.rx_tail = 0;
+        self.tx_head = 0;
+        self.tx_tail = 0;
+        self.phase = PumpPhase::Idle;
+        self.tx_active = false;
+        self.tx_requested = 0;
+        self.tx_ptr = 0;
+        self.tx_extent = 0;
+        self.tx_sent = 0;
+        self.tx_fresh = false;
+    }
+
+    fn rx_push(&mut self, b: u8) -> bool {
+        let next = (self.rx_head + 1) % PUMP_RX_CAP;
+        if next == self.rx_tail {
+            return false; // full: byte dropped (frame CRC/sync recovers)
+        }
+        self.rx_ring[self.rx_head] = b;
+        self.rx_head = next;
+        true
+    }
+
+    fn rx_pop(&mut self) -> Option<u8> {
+        if self.rx_head == self.rx_tail {
+            return None;
+        }
+        let b = self.rx_ring[self.rx_tail];
+        self.rx_tail = (self.rx_tail + 1) % PUMP_RX_CAP;
+        Some(b)
+    }
+
+    fn tx_pop(&mut self) -> Option<u8> {
+        if self.tx_head == self.tx_tail {
+            return None;
+        }
+        let b = self.tx_ring[self.tx_tail];
+        self.tx_tail = (self.tx_tail + 1) % PUMP_TX_CAP;
+        Some(b)
+    }
+
+    /// IRQ pump body: drain RXDR into the RX ring and refill TXDR from TX
+    /// staging (0xFF pad once staging empties — the old filler semantics).
+    /// ADDR/STOPF/NACKF/error flags are deliberately NOT cleared here;
+    /// [`Stm32I2cTarget::service_once`] owns them via ICR.
+    ///
+    /// The caller must invoke this from the peripheral's EV/ER ISR (highest
+    /// priority) and must guarantee it never runs concurrently with
+    /// `service_once` — the runner serializes both through the same static
+    /// target store with the task-side accessor masking interrupts.
+    pub fn pump_isr<R: I2cTargetRegs>(&mut self) {
+        if !self.pump_active {
+            return;
+        }
+        let regs = R::target_regs();
+        let mut guard = 0u32;
+        while regs.isr().read().rxne() && guard < 300 {
+            let b = regs.rxdr().read().rxdata();
+            let _ = self.rx_push(b);
+            guard += 1;
+        }
+        // TX refill gated on CR1.TXIE: the prefill staging swap in
+        // `service_once` runs with TXIE briefly off and must not interleave
+        // with a pad/stale-byte refill.
+        if regs.cr1().read().txie() {
+            let mut guard = 0u32;
+            while regs.isr().read().txis() && guard < 300 {
+                match self.tx_pop() {
+                    Some(b) => {
+                        self.tx_sent += 1;
+                        regs.txdr().write(|w| w.set_txdata(b));
+                    }
+                    None if self.tx_active => {
+                        regs.txdr().write(|w| w.set_txdata(0xFF));
+                    }
+                    None => {
+                        // Mask TXIE so TXIS=1 does not re-trigger I2C2_EV at P0
+                        // and starve P1/main before prefill_read() runs.
+                        regs.cr1().modify(|w| w.set_txie(false));
+                        break;
+                    }
+                }
+                guard += 1;
+            }
+        }
+    }
+
+    /// Re-install the pump CR1 configuration and clear all pump state.
+    /// Call after any out-of-band peripheral reset (e.g. the runner's RCC
+    /// stuck-bus recovery, which restores only PE/TIMINGR/OAR1) — the
+    /// immediate counterpart of `service_once`'s idle re-apply; the bus
+    /// must be idle.
+    pub fn rearm_pump<R: I2cTargetRegs>(&mut self) {
+        apply_no_stretch::<R>();
+        self.pump_reset();
+        flush_hw_txdr::<R>();
+        self.pump_active = true;
+    }
+
+    /// Stage a completed multi-byte write frame (`STOPF` with `> 2` RX bytes)
+    /// from the RX ring into `write_buf` and clear `STOPF` immediately in P0,
+    /// deferring hook/register-server application to [`apply_staged_write_frame`]
+    /// in P1. Returns `true` if a frame was staged.
+    pub fn stage_write_frame<R: I2cTargetRegs>(&mut self) -> bool {
+        let regs = R::target_regs();
+        let isr = regs.isr().read();
+        if !isr.stopf() || self.phase != PumpPhase::WriteInFlight || self.rx_buffered() <= 2 {
+            return false;
+        }
+        regs.icr().write(|w| w.set_stopcf(true));
+        for _ in 0..64 {
+            if !regs.isr().read().stopf() {
+                break;
+            }
+        }
+        if self.tx_active {
+            let _ = self.finalize_read::<R>();
+        }
+        self.phase = PumpPhase::Idle;
+        let mut bytes = 0usize;
+        while bytes < self.write_buf.len() {
+            match self.rx_pop() {
+                Some(b) => {
+                    self.write_buf[bytes] = b;
+                    bytes += 1;
+                }
+                None => break,
+            }
+        }
+        while self.rx_pop().is_some() {}
+        self.pending_write_len = bytes;
+        true
+    }
+
+    /// Apply a write frame previously staged by [`stage_write_frame`].
+    pub fn apply_staged_write_frame<R: I2cTargetRegs>(
+        &mut self,
+    ) -> Option<Result<ServiceOutcome, Error>> {
+        let bytes = self.pending_write_len;
+        if bytes == 0 {
+            return None;
+        }
+        self.pending_write_len = 0;
+        Some(self.process_write_buf::<R>(bytes))
+    }
+
+    /// Apply one completed write frame from the RX ring: strobe hook, user
+    /// hooks, then the register server — exactly the old blocking ordering.
+    /// Frames longer than the staging buffer keep the old drain semantics
+    /// (first [`WRITE_BUF_LEN`] bytes applied, remainder discarded).
+    fn apply_rx_frame<R: I2cTargetRegs>(&mut self) -> Result<ServiceOutcome, Error> {
+        let mut bytes = 0usize;
+        while bytes < self.write_buf.len() {
+            match self.rx_pop() {
+                Some(b) => {
+                    self.write_buf[bytes] = b;
+                    bytes += 1;
+                }
+                None => break,
+            }
+        }
+        while self.rx_pop().is_some() {}
+        self.process_write_buf::<R>(bytes)
+    }
+
+    fn process_write_buf<R: I2cTargetRegs>(&mut self, bytes: usize) -> Result<ServiceOutcome, Error> {
+        let frame = &self.write_buf[..bytes];
+
+        // BareBoot handsfree strobe. Checked BEFORE the user hooks and
+        // before the register server so an in-band strobe is never
+        // mistaken for a register-pointer latch. `enter_bareboot`
+        // diverges (system reset), so no register state is touched on
+        // a match. MUST be serviced in interrupt context (see module
+        // docs / doc section 6).
+        #[cfg(feature = "bareboot")]
+        if let Some(target) = self.bootloader_target {
+            i2c_isr_strobe_hook(frame, target);
+        }
+
+        // Raw-frame observer (e.g. handsfree bootloader trigger). Runs in
+        // the caller's context, before the register server would mistake
+        // a one-byte command frame for a register-pointer latch. A hook
+        // may reset the MCU and never return.
+        let hook = self.write_hook;
+        if let Some(hook) = hook {
+            hook(frame);
+        }
+
+        // Context-capable observer, after the plain hook and before
+        // the register server interprets the pointer byte.
+        let hook_ctx = self.write_hook_ctx;
+        if let Some(hook_ctx) = hook_ctx {
+            let ctx = self.server.map_mut().handler();
+            hook_ctx(frame, ctx);
+        }
+
+        match self.server.on_write(frame) {
+            Ok(()) => {
+                // In NOSTRETCH mode, preload TXDR immediately after a register-
+                // pointer write (<= 2 bytes) so the following READ transaction
+                // has byte 0 already in TXDR before SLA+R arrives.
+                if bytes <= 2 {
+                    let _ = self.prefill_read::<R>();
+                }
+                Ok(ServiceOutcome::WritePhase { bytes })
+            }
+            // Rejected phase: consumed, error kept visible to the app.
+            Err(error) => {
+                log_error!("i2c target: server rejected write phase (bytes={})", bytes);
+                Ok(ServiceOutcome::WriteRejected { bytes, error })
+            }
+        }
+    }
+
+    /// Prefetch the read window from the latched pointer and stage it for
+    /// clock-out by the pump ISR. Returns the preliminary `ReadPhase`
+    /// (`delivered: 0`); the delivered count is finalized by
+    /// `finalize_read` at STOPF/NACKF or a superseding repeated START.
+    fn prefill_read<R: I2cTargetRegs>(&mut self) -> Result<ServiceOutcome, Error> {
+        // Prefill policy (module docs): bounded by the map extent from the
+        // latched pointer, so on_read cannot fail — BufferTooSmall is
+        // structurally impossible and out-of-extent requests are
+        // window-clamped to 0 (the 0xFF filler then covers the wire).
+        let ptr = usize::from(self.server.map().pointer());
+        let extent = self.server.map().extent();
+        let requested = extent.saturating_sub(ptr).min(self.read_buf.len());
+        let _ = self
+            .server
+            .on_read(requested, &mut self.read_buf[..requested])
+            .unwrap_or(0);
+
+        let regs = R::target_regs();
+        // Staging swap under a critical section (masks P0 byte pump) + TXIE-off
+        // window: the ISR must not refill TXDR or race CR1/ring pointers
+        // mid-swap. The HW TXDR flush drops any byte preloaded by an earlier
+        // aborted read.
+        cortex_m::interrupt::free(|_| {
+            regs.cr1().modify(|w| w.set_txie(false));
+            self.tx_head = self.tx_tail;
+            self.tx_sent = 0;
+            flush_hw_txdr::<R>();
+            // Inlined staging push (disjoint-field borrows: `read_buf` is read
+            // while `tx_ring/head/tail` are written). `requested` ≤ READ_WINDOW
+            // ≪ PUMP_TX_CAP, so the full case is unreachable here.
+            let mut staged = 0usize;
+            if requested > 0 {
+                // Preload byte 0 directly into TXDR so NOSTRETCH mode does not
+                // underrun (OVR) on the first clock before TXIS ISR fires.
+                regs.txdr().write(|w| w.set_txdata(self.read_buf[0]));
+                self.tx_sent = 1;
+                staged = 1;
+            }
+            while staged < requested {
+                let next = (self.tx_head + 1) % PUMP_TX_CAP;
+                if next == self.tx_tail {
+                    break;
+                }
+                self.tx_ring[self.tx_head] = self.read_buf[staged];
+                self.tx_head = next;
+                staged += 1;
+            }
+            self.tx_requested = requested;
+            self.tx_ptr = ptr;
+            self.tx_extent = extent;
+            self.tx_active = true;
+            self.tx_fresh = true;
+            regs.cr1().modify(|w| w.set_txie(true));
+        });
+        Ok(ServiceOutcome::ReadPhase {
+            requested,
+            delivered: 0,
+        })
+    }
+
+    /// Finalize the in-flight read at STOPF/NACKF (or a superseding repeated
+    /// START): re-latch the pointer for a short master per the prefill
+    /// policy and report the delivered count.
+    /// Speculatively prefill TXDR + `tx_ring` from the first 2 buffered RX
+    /// bytes (without consuming `rx_ring`) so a following Repeated START
+    /// `ADDR(Read)` already has byte 0 in `TXDR` before `ADDR` arrives.
+    pub fn speculative_prefill_from_rx2<R: I2cTargetRegs>(&mut self) {
+        if self.phase != PumpPhase::WriteInFlight || self.tx_fresh || self.rx_buffered() != 2 {
+            return;
+        }
+        let b0 = self.rx_ring[self.rx_tail];
+        let b1 = self.rx_ring[(self.rx_tail + 1) % PUMP_RX_CAP];
+        if self.server.on_write(&[b0, b1]).is_ok() {
+            let _ = self.prefill_read::<R>();
+        }
+    }
+
+    /// Finalize the in-flight read at STOPF/NACKF (or a superseding repeated
+    /// START): re-latch the pointer for a short master per the prefill
+    /// policy and report the delivered count.
+    fn finalize_read<R: I2cTargetRegs>(&mut self) -> ServiceOutcome {
+        let requested = self.tx_requested;
+        let delivered = self.tx_sent.min(requested);
+        if delivered < requested {
+            // Short master: reposition the register pointer so the *next*
+            // read transaction continues the byte stream exactly where this
+            // one ended (pointer-only phase).
+            let next = self.tx_ptr + delivered;
+            if next < self.tx_extent {
+                let _ = self.server.on_write(&[next as u8]);
+            }
+        }
+        let regs = R::target_regs();
+        cortex_m::interrupt::free(|_| {
+            regs.cr1().modify(|w| w.set_txie(false));
+            self.tx_head = self.tx_tail;
+            flush_hw_txdr::<R>();
+            regs.icr().write(|w| w.set_nackcf(true));
+        });
+        self.tx_active = false;
+        self.tx_requested = 0;
+        self.tx_sent = 0;
+        self.tx_fresh = false;
+        ServiceOutcome::ReadPhase { requested, delivered }
+    }
+
+    /// Consumes at most one completed pump event (non-blocking): address
+    /// matches are consumed into the phase state, write frames are applied
+    /// when STOPF or a repeated START completes them, and read prefills are
+    /// staged for the pump ISR (their `delivered` count is finalized at
+    /// STOPF/NACKF by a later call — the prefill call itself reports
+    /// `delivered: 0`). Drive it from the same ISR context as
+    /// [`Stm32I2cTarget::pump_isr`] after pumping bytes, looping until
+    /// `Idle` (a repeated-START write→read sequence needs two calls:
+    /// `WritePhase`, then the `ReadPhase` prefill).
     ///
     /// # Interrupt context (BareBoot strobe)
     ///
@@ -363,119 +825,147 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     /// one-byte `0xF0` strobe preempts a starved motor task. See the module
     /// docs and section 6 of `bareBoot/docs/handsfree-app-updates.md`.
     ///
-    /// - No address match pending → [`ServiceOutcome::Idle`] immediately.
-    /// - Write command → the received frame is applied via
-    ///   [`TargetTransport::on_write`]; a server rejection is consumed on the
-    ///   wire and surfaced via [`ServiceOutcome::WriteRejected`].
-    /// - Read command → the response window is prefetched under the documented
-    ///   policy and streamed via [`TargetTransport::on_read`], then
-    ///   [`ServiceOutcome::ReadPhase`] reports the delivered count.
-    ///
-    /// Upstream Reference: `ref/embassy/embassy-stm32/src/i2c/v2.rs`
-    /// (`blocking_listen`, `blocking_respond_to_write`,
-    /// `blocking_respond_to_read`).
+    /// - No event pending → [`ServiceOutcome::Idle`] immediately.
+    /// - Completed write frame → applied via [`TargetTransport::on_write`]
+    ///   (strobe/hooks first, exactly as the old blocking path); a server
+    ///   rejection is consumed on the wire and surfaced via
+    ///   [`ServiceOutcome::WriteRejected`].
+    /// - Read address → the response window is prefetched under the documented
+    ///   policy and staged via [`TargetTransport::on_read`].
     pub fn service_once<R: I2cTargetRegs>(&mut self) -> Result<ServiceOutcome, Error> {
-        // Idle probe: the ADDR flag is set while the master is matched and the
-        // bus stretched; reading it is side-effect-free and does not clear it.
-        let isr = R::target_regs().isr().read();
-        if !isr.addr() {
+        // ISR snapshot: side-effect-free; ADDR/STOPF/NACKF/error bits are
+        // owned by this function (cleared via ICR below), never by the pump.
+        let regs = R::target_regs();
+        let isr = regs.isr().read();
+        // Re-apply the pump CR1 if an out-of-band peripheral reset (e.g. the
+        // runner's RCC stuck-SDA recovery, which only restores
+        // PE/TIMINGR/OAR1) cleared it. Only on an idle bus (!ADDR && !BUSY)
+        // so the PE toggle cannot abort a live transaction; the config is
+        // normally already in place (see `new`) and this is then just the
+        // CR1 read. Pump state resets with it (the reset dropped any
+        // in-flight bytes anyway).
+        if !regs.cr1().read().nostretch() && !isr.addr() && !isr.busy() {
+            apply_no_stretch::<R>();
+            self.pump_reset();
+            self.pump_active = true;
+        }
+        // In NOSTRETCH mode, OVR latches on TX underrun when a master clocks
+        // a read before TXDR is loaded; clear OVRCF without resetting the bus.
+        if isr.ovr() {
+            regs.icr().write(|w| w.set_ovrcf(true));
+        }
+        let bus_err = isr.berr() || isr.arlo() || isr.pecerr() || isr.timeout();
+        if bus_err && !isr.addr() && self.phase == PumpPhase::Idle && !self.tx_active {
             // Latched bus-error flags (BERR/ARLO/OVR/PECERR/TIMEOUT) must be
-            // cleared even when no address match is pending: with ERRIE armed
+            // cleared even when nothing else is pending: with ERRIE armed
             // they re-trigger I2C_EV/I2C_ER forever (the loop breaks on Idle
             // without ever consuming them), starving every lower-priority
             // context until the watchdog resets the chip — observed on
             // hardware after a bootloader->app takeover glitch latched BERR.
-            // Clear via ICR only when ADDR is not also pending, so a real
-            // match in flight is never discarded.
-            if isr.berr() || isr.arlo() || isr.ovr() || isr.pecerr() || isr.timeout() {
-                R::target_regs().icr().write(|w| w.0 = 0xFFFF_FFFF);
-            }
+            regs.icr().write(|w| w.0 = 0xFFFF_FFFF);
             return Ok(ServiceOutcome::Idle);
         }
 
-        // ADDR is intentionally NOT cleared here: the respond_* call clears it
-        // once the transfer is queued, which releases the clock stretch.
-        let command = self.i2c.blocking_listen()?;
-
-        match command.kind {
-            SlaveCommandKind::Write => {
-                let bytes = self.i2c.blocking_respond_to_write(&mut self.write_buf)?;
-                let frame = &self.write_buf[..bytes];
-
-                // BareBoot handsfree strobe. Checked BEFORE the user hooks and
-                // before the register server so an in-band strobe is never
-                // mistaken for a register-pointer latch. `enter_bareboot`
-                // diverges (system reset), so no register state is touched on
-                // a match. MUST be serviced in interrupt context (see module
-                // docs / doc section 6).
-                #[cfg(feature = "bareboot")]
-                if let Some(target) = self.bootloader_target {
-                    i2c_isr_strobe_hook(frame, target);
-                }
-
-                // Raw-frame observer (e.g. handsfree bootloader trigger). Runs in
-                // the caller's context, before the register server would mistake
-                // a one-byte command frame for a register-pointer latch. A hook
-                // may reset the MCU and never return.
-                let hook = self.write_hook;
-                if let Some(hook) = hook {
-                    hook(frame);
-                }
-
-                // Context-capable observer, after the plain hook and before
-                // the register server interprets the pointer byte.
-                let hook_ctx = self.write_hook_ctx;
-                if let Some(hook_ctx) = hook_ctx {
-                    let ctx = self.server.map_mut().handler();
-                    hook_ctx(frame, ctx);
-                }
-
-                match self.server.on_write(frame) {
-                    Ok(()) => Ok(ServiceOutcome::WritePhase { bytes }),
-                    // Rejected phase: consumed, error kept visible to the app.
-                    Err(error) => {
-                        log_error!("i2c target: server rejected write phase (bytes={})", bytes);
-                        Ok(ServiceOutcome::WriteRejected { bytes, error })
-                    }
+        if isr.addr() {
+            if bus_err {
+                // Error latched against a live match: discard the transaction
+                // (the all-ones ICR write also clears ADDRF) and surface the
+                // bus fault, mirroring the old blocking-path `Err` that made
+                // the runner reinitialize the peripheral.
+                regs.icr().write(|w| w.0 = 0xFFFF_FFFF);
+                self.pump_reset();
+                return Err(Error::Bus(i2c::Error::Bus));
+            }
+            let read_dir = isr.dir() == pac::i2c::vals::Dir::Read;
+            regs.icr().write(|w| w.set_addrcf(true));
+            for _ in 0..64 {
+                if !regs.isr().read().addr() {
+                    break;
                 }
             }
-            SlaveCommandKind::Read => {
-                // Prefill policy (module docs): bounded by the map extent from
-                // the latched pointer, so on_read cannot fail — BufferTooSmall
-                // is structurally impossible and out-of-extent requests are
-                // window-clamped to 0 (the 0xFF filler then covers the wire).
-                let ptr = usize::from(self.server.map().pointer());
-                let extent = self.server.map().extent();
-                let requested = extent.saturating_sub(ptr).min(self.read_buf.len());
-                let _delivered = self
-                    .server
-                    .on_read(requested, &mut self.read_buf[..requested])
-                    .unwrap_or(0);
-
-                // Disjoint field borrows: tx buffer only passed by reference.
-                let status = self
-                    .i2c
-                    .blocking_respond_to_read(&self.read_buf[..requested])?;
-
-                let delivered = match status {
-                    i2c::SendStatus::Done => requested,
-                    i2c::SendStatus::LeftoverBytes(leftover) => {
-                        // Short master: reposition the register pointer so the
-                        // *next* read transaction continues the byte stream
-                        // exactly where this one ended (pointer-only phase).
-                        if leftover > 0 {
-                            let next = ptr + requested.saturating_sub(leftover);
-                            if next < extent {
-                                let _ = self.server.on_write(&[next as u8]);
-                            }
+            if read_dir && self.phase == PumpPhase::WriteInFlight {
+                // Repeated START terminates a write phase (pointer latch).
+                // If `speculative_prefill_from_rx2` already staged TXDR + tx_ring
+                // for this 2-byte pointer, consume the RX ring and keep the
+                // preloaded TXDR untouched (never flush/re-prefill mid-ADDR!).
+                self.phase = PumpPhase::Idle;
+                if self.tx_fresh && self.rx_buffered() == 2 {
+                    self.tx_fresh = false;
+                    let mut bytes = 0usize;
+                    while bytes < 2 {
+                        if let Some(b) = self.rx_pop() {
+                            self.write_buf[bytes] = b;
+                            bytes += 1;
+                        } else {
+                            break;
                         }
-                        requested.saturating_sub(leftover)
                     }
-                };
+                    return Ok(ServiceOutcome::WritePhase { bytes });
+                }
+                let write_outcome = self.apply_rx_frame::<R>()?;
+                if !self.tx_active {
+                    let _ = self.prefill_read::<R>()?;
+                }
+                self.tx_fresh = false;
+                return Ok(write_outcome);
+            }
+            if read_dir && self.tx_active {
+                if self.tx_fresh {
+                    self.tx_fresh = false;
+                    return Ok(ServiceOutcome::ReadPhase {
+                        requested: self.tx_requested,
+                        delivered: 0,
+                    });
+                }
+                let _ = self.finalize_read::<R>();
+                return self.prefill_read::<R>();
+            }
+            if read_dir {
+                return self.prefill_read::<R>();
+            }
+            if self.tx_active {
+                let _ = self.finalize_read::<R>();
+            }
+            self.phase = PumpPhase::WriteInFlight;
+            return Ok(ServiceOutcome::Idle);
+        }
 
-                Ok(ServiceOutcome::ReadPhase { requested, delivered })
+        if isr.stopf() {
+            regs.icr().write(|w| w.set_stopcf(true));
+            for _ in 0..64 {
+                if !regs.isr().read().stopf() {
+                    break;
+                }
+            }
+            if self.tx_active {
+                // If this STOPF ends a WriteInFlight (e.g. a >2-byte write
+                // after speculative prefill), drop the speculative TX state
+                // and apply the RX frame.
+                let was_write = self.phase == PumpPhase::WriteInFlight;
+                let outcome = self.finalize_read::<R>();
+                if was_write {
+                    self.phase = PumpPhase::Idle;
+                    return self.apply_rx_frame::<R>();
+                }
+                return Ok(outcome);
+            }
+            if self.phase == PumpPhase::WriteInFlight {
+                self.phase = PumpPhase::Idle;
+                return self.apply_rx_frame::<R>();
             }
         }
+        if isr.nackf() {
+            regs.icr().write(|w| w.set_nackcf(true));
+            for _ in 0..64 {
+                if !regs.isr().read().nackf() {
+                    break;
+                }
+            }
+            if self.tx_active {
+                return Ok(self.finalize_read::<R>());
+            }
+        }
+        Ok(ServiceOutcome::Idle)
     }
 
     /// Convenience blocking loop for the simplest apps: drives
@@ -485,7 +975,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     pub fn run_forever<R: I2cTargetRegs>(mut self) -> ! {
         loop {
             if self.service_once::<R>().is_err() {
-                // Bus-level fault: state already reset by the embassy driver;
+                // Bus-level fault: pump state already reset by `service_once`;
                 // log and keep listening (a wedged bus needs a re-init task).
                 log_error!("i2c target: bus-level fault in service loop");
             }

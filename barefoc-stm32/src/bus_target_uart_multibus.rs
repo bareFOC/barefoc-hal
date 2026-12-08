@@ -1,0 +1,697 @@
+//! STM32H5 UART Multibus **target** adapter (uart-multibus-transport task 3.2).
+//!
+//! App-side counterpart of the bootloader's `UartMultibusTransport`
+//! (`bareboot-framing`): the same shared envelope parser
+//! (`bare_commons::multibus_wire::EnvelopeParser`) and channel-0 payload
+//! codecs, with channel-0 discovery/baud handling at transport level and
+//! the `barefoc-multibus` [`RegServer`] served over envelope channel 2 on
+//! the split two-wire profile (DOWN = PB7/USART1 RX, UP = PB6/USART1 TX
+//! GPIO-switched floating/open-drain/push-pull, mirroring
+//! [`crate::bus_target_uart`] register setup).
+//!
+//! # Either/or linking on STM32H503 (design D-F)
+//!
+//! The STM32H503 app image fills its 90,112 B slot (89,876 B measured), so
+//! this target is **feature-selected per board profile** (`uart-multibus`)
+//! and must never be co-linked with `bus_target_i2c` (`multibus`) on
+//! STM32H503 — enforced by a `compile_error!` in `lib.rs` until the
+//! FishyServo flash trims land.
+//!
+//! # Channel-2 register semantics (datagram form of the pointer idiom)
+//!
+//! The envelope is a request/response datagram, unlike I2C phases:
+//! - payload of exactly 2 bytes = pointer latch + read request: the server
+//!   replies with one channel-2 envelope containing up to
+//!   [`READ_WINDOW`] bytes from the latched pointer (the I2C read-prefill
+//!   policy), or a single `0xFF` byte when the latch was rejected.
+//! - longer payload = write phase via `TargetTransport::on_write`; the
+//!   reply is one channel-2 byte: `0` applied, `1` rejected.
+//!
+//! # Mailbox adoption
+//!
+//! [`Stm32UartMultibusTarget::new_with_mailbox`] adopts `(addr, baud)` from
+//! a CRC-valid `BUS_TYPE_UART_MULTIBUS` handoff (consumed by the caller via
+//! `crate::bootloader::read_soft_reset_mailbox` + clear), falling back to
+//! the slot address / 115200 defaults. The bootloader clears the mailbox
+//! on POR/watchdog entry, so adoption across a plain app reset is also
+//! CRC-gated.
+//!
+//! References: `reports/uart_multibus_transport_assessment.md` sections
+//! 3-4, `openspec/changes/uart-multibus-transport/{design.md,specs/multibus-bus-target/spec.md}`.
+
+#[cfg(feature = "bareboot")]
+use bareboot_helper::BootTarget;
+use bare_commons::multibus_wire::{
+    control as mc, ctrl, EnvelopeEvent, EnvelopeParser, CHANNEL_APP, CHANNEL_CONTROL,
+};
+use barefoc_multibus::transport::{RegServer, TargetTransport};
+use embassy_stm32::pac;
+
+/// Prefetch window for a channel-2 read-request reply (matches the I2C
+/// target adapter's read-prefill policy).
+pub const READ_WINDOW: usize = 32;
+
+/// One serviced UART Multibus event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MultibusServiceOutcome {
+    /// No complete envelope for this node in this poll.
+    Idle,
+    /// A channel-1 (bootloader) envelope was ignored: the app is
+    /// envelope-only and never surfaces bareBoot payloads.
+    Ignored { bytes: usize },
+    /// A channel-0 control frame for this node was handled at transport
+    /// level (discovery handled internally; any reply already sent).
+    ControlHandled,
+    /// A channel-2 write phase was applied/rejected by the register server.
+    RegisterWrite {
+        bytes: usize,
+        applied: Result<(), barefoc_multibus::table::Error>,
+    },
+    /// A channel-2 pointer-latch read request was served (`bytes` data
+    /// bytes in the reply envelope).
+    RegisterRead { bytes: usize },
+}
+
+/// Raw-frame observer invoked with the stripped channel-2 payload before
+/// the register server sees it (mirrors `bus_target_i2c`'s write hook;
+/// may legitimately never return, e.g. a bootloader-entry hook).
+pub type WriteFrameHook = fn(&[u8]);
+
+/// GPIOA.. registers for UP-pin (PB6) mode switching (raw offsets, like the
+/// STM32H503 bootloader HAL; PB6 is fixed by the H5 multibus profile).
+const GPIOB_BASE: u32 = 0x4202_0400;
+const UP_PIN: u32 = 6;
+const DOWN_PIN: u32 = 7;
+
+/// Adopt `(addr, baud)` from a CRC-valid UART Multibus mailbox handoff,
+/// else the supplied fallbacks. Pure logic (host-testable in principle):
+/// requires `bus_type == BUS_TYPE_UART_MULTIBUS` under the protocol CRC +
+/// magic validity, a session-range address, and a nonzero session baud
+/// (zero baud means "not handed off" -> fallback baud).
+pub fn adopt_mailbox(
+    mailbox: Option<&bare_commons::SoftResetMailbox>,
+    fallback_addr: u8,
+    fallback_baud: u32,
+) -> (u8, u32) {
+    match mailbox {
+        Some(mb)
+            if mb.is_valid()
+                && mb.bus_type == bare_commons::SoftResetMailbox::BUS_TYPE_UART_MULTIBUS
+                && bare_commons::multibus_wire::is_session_addr(mb.dynamic_node_id) =>
+        {
+            let baud = mb.session_baud();
+            (
+                mb.dynamic_node_id,
+                if baud == 0 {
+                    fallback_baud
+                } else {
+                    baud
+                },
+            )
+        }
+        _ => (fallback_addr, fallback_baud),
+    }
+}
+
+/// Register-strobe detection on a stripped channel-2 payload, mirroring
+/// the I2C target's ISR strobe patterns (`[0xF0]`, or a `0xF0` write to
+/// register `0x63` in its 1- and 2-byte pointer forms).
+pub fn uart_multibus_strobe(payload: &[u8]) -> bool {
+    payload == [bareboot_helper::I2C_CMD_ENTER_BOOTLOADER]
+        || (payload.len() >= 2
+            && payload[0] == 0x63
+            && payload[1] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
+        || (payload.len() >= 3
+            && payload[0] == 0x00
+            && payload[1] == 0x63
+            && payload[2] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
+        || (payload.len() >= 3
+            && payload[0] == 0x01
+            && payload[1] == 0x23
+            && payload[2] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
+}
+
+/// Drive modes re-declared locally to avoid a `bareboot-framing` dependency
+/// in the app HAL crate (the parser/codecs are shared through
+/// `bare-commons`; session logic is mirrored from the bootloader
+/// transport and covered by its mock-HAL tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpMode {
+    RxIdle,
+    TxOpenDrain,
+    TxPushPull,
+}
+
+fn set_up_mode(mode: UpMode) {
+    let moder = GPIOB_BASE as *mut u32;
+    let otyper = (GPIOB_BASE + 0x04) as *mut u32;
+    let ospeedr = (GPIOB_BASE + 0x08) as *mut u32;
+    let pupdr = (GPIOB_BASE + 0x0C) as *mut u32;
+    let afr0 = (GPIOB_BASE + 0x20) as *mut u32;
+    let shift2 = UP_PIN * 2;
+    // SAFETY: GPIOB is clock-enabled in `new`; every access touches only
+    // PB6's field. PUPDR is always cleared for UP (floating-only RxIdle).
+    unsafe {
+        core::ptr::write_volatile(
+            pupdr,
+            core::ptr::read_volatile(pupdr) & !(0x03 << shift2),
+        );
+        match mode {
+            UpMode::RxIdle => {
+                core::ptr::write_volatile(
+                    moder,
+                    core::ptr::read_volatile(moder) & !(0x03 << shift2),
+                );
+                core::ptr::write_volatile(
+                    otyper,
+                    core::ptr::read_volatile(otyper) & !(1u32 << UP_PIN),
+                );
+            }
+            UpMode::TxOpenDrain => {
+                core::ptr::write_volatile(
+                    afr0,
+                    (core::ptr::read_volatile(afr0) & !(0x0F << (UP_PIN * 4))) | (7 << (UP_PIN * 4)),
+                );
+                core::ptr::write_volatile(
+                    otyper,
+                    core::ptr::read_volatile(otyper) | (1u32 << UP_PIN),
+                );
+                core::ptr::write_volatile(
+                    ospeedr,
+                    (core::ptr::read_volatile(ospeedr) & !(0x03 << shift2)) | (0x01 << shift2),
+                );
+                core::ptr::write_volatile(
+                    moder,
+                    (core::ptr::read_volatile(moder) & !(0x03 << shift2)) | (0x02 << shift2),
+                );
+            }
+            UpMode::TxPushPull => {
+                core::ptr::write_volatile(
+                    afr0,
+                    (core::ptr::read_volatile(afr0) & !(0x0F << (UP_PIN * 4))) | (7 << (UP_PIN * 4)),
+                );
+                core::ptr::write_volatile(
+                    otyper,
+                    core::ptr::read_volatile(otyper) & !(1u32 << UP_PIN),
+                );
+                core::ptr::write_volatile(
+                    ospeedr,
+                    (core::ptr::read_volatile(ospeedr) & !(0x03 << shift2)) | (0x01 << shift2),
+                );
+                core::ptr::write_volatile(
+                    moder,
+                    (core::ptr::read_volatile(moder) & !(0x03 << shift2)) | (0x02 << shift2),
+                );
+            }
+        }
+    }
+}
+
+/// STM32H5 UART Multibus app target: shared envelope parser + channel-0 at
+/// transport level + `RegServer` over channel 2. Drive it from the single
+/// application task: publish telemetry between [`Self::service_once`]
+/// calls, and call [`Self::tick_1ms`] once per millisecond (parser idle
+/// resync + baud-revert watchdog), exactly like the bootloader transport.
+pub struct Stm32UartMultibusTarget<C, const CAP: usize, const MAX_ENTRIES: usize> {
+    server: RegServer<C, CAP, MAX_ENTRIES>,
+    parser: EnvelopeParser,
+    own_addr: u8,
+    node_uid: u64,
+    muted: bool,
+    baud: u32,
+    pending_baud: Option<u32>,
+    pending_ms: u32,
+    revert_ms: Option<u32>,
+    last_persist_request: Option<u8>,
+    write_hook: Option<WriteFrameHook>,
+    #[cfg(feature = "bareboot")]
+    bootloader_target: Option<BootTarget>,
+}
+
+impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, CAP, MAX_ENTRIES> {
+    /// Initialize USART1 (PB7=DOWN/RX, PB6=UP/TX AF7) at `baud` (the
+    /// session baud: mailbox-adopted 1 Mbps typical, or 115200 fallback).
+    pub fn new(
+        server: RegServer<C, CAP, MAX_ENTRIES>,
+        addr: u8,
+        baud: u32,
+        node_uid: u64,
+    ) -> Self {
+        let pclk2_hz = embassy_stm32::rcc::frequency::<embassy_stm32::peripherals::USART1>().0;
+        let brr = (pclk2_hz / baud.max(1200)).max(16);
+
+        pac::RCC.ahb2enr().modify(|w| w.set_gpioben(true));
+        pac::RCC.apb2enr().modify(|w| w.set_usart1en(true));
+        cortex_m::asm::dsb();
+
+        // DOWN (PB7): RX alternate function. UP (PB6): starts floating.
+        let gpiob = pac::GPIOB;
+        gpiob.afr(0).modify(|w| {
+            w.set_afr(7, 7);
+            w.set_afr(6, 7);
+        });
+        gpiob.moder().modify(|w| {
+            w.set_moder(7, pac::gpio::vals::Moder::Alternate);
+            w.set_moder(6, pac::gpio::vals::Moder::Input);
+        });
+        gpiob.pupdr().modify(|w| {
+            w.set_pupdr(7, pac::gpio::vals::Pupdr::Floating);
+            w.set_pupdr(6, pac::gpio::vals::Pupdr::Floating);
+        });
+        set_up_mode(UpMode::RxIdle);
+        let _ = DOWN_PIN;
+
+        let usart = pac::USART1;
+        usart.cr1().write(|w| w.0 = 0);
+        usart.cr2().write(|w| w.0 = 0);
+        usart.cr3().write(|w| w.0 = 0);
+        usart.brr().write(|w| w.set_brr(brr as u16));
+        usart.icr().write(|w| w.0 = 0xFFFF_FFFF);
+        usart.cr1().write(|w| {
+            w.set_ue(true);
+            w.set_re(true);
+            w.set_te(true);
+            w.set_fifoen(true);
+        });
+
+        Self {
+            server,
+            parser: EnvelopeParser::new(addr, 50),
+            own_addr: addr,
+            node_uid,
+            muted: addr == bare_commons::multibus_wire::ADDR_UNASSIGNED,
+            baud,
+            pending_baud: None,
+            pending_ms: 0,
+            revert_ms: None,
+            last_persist_request: None,
+            write_hook: None,
+            #[cfg(feature = "bareboot")]
+            bootloader_target: None,
+        }
+    }
+
+    /// Construct with mailbox `(addr, baud)` adoption (CRC-gated, slot +
+    /// 115200 fallbacks). The caller owns consuming/clearing the mailbox.
+    pub fn new_with_mailbox(
+        server: RegServer<C, CAP, MAX_ENTRIES>,
+        fallback_addr: u8,
+        fallback_baud: u32,
+        mailbox: Option<&bare_commons::SoftResetMailbox>,
+        node_uid: u64,
+    ) -> Self {
+        let (addr, baud) = adopt_mailbox(mailbox, fallback_addr, fallback_baud);
+        Self::new(server, addr, baud, node_uid)
+    }
+
+    pub fn server(&self) -> &RegServer<C, CAP, MAX_ENTRIES> {
+        &self.server
+    }
+
+    pub fn server_mut(&mut self) -> &mut RegServer<C, CAP, MAX_ENTRIES> {
+        &mut self.server
+    }
+
+    pub fn address(&self) -> u8 {
+        self.own_addr
+    }
+
+    pub fn baud(&self) -> u32 {
+        self.baud
+    }
+
+    pub fn node_uid(&self) -> u64 {
+        self.node_uid
+    }
+
+    pub fn take_persist_request(&mut self) -> Option<u8> {
+        self.last_persist_request.take()
+    }
+
+    pub fn set_write_frame_hook(&mut self, hook: Option<WriteFrameHook>) {
+        self.write_hook = hook;
+    }
+
+    /// Arm handsfree bootloader entry on a register strobe inside a
+    /// channel-2 payload (see [`uart_multibus_strobe`]); entry goes through
+    /// `enter_bareboot_with_node_id(.., BUS_TYPE_UART_MULTIBUS)` so the
+    /// bootloader re-listens at 115200 on this same segment.
+    #[cfg(feature = "bareboot")]
+    pub fn enable_bootloader(&mut self, target: BootTarget) {
+        self.bootloader_target = Some(target);
+    }
+
+    #[cfg(feature = "bareboot")]
+    pub fn disable_bootloader(&mut self) {
+        self.bootloader_target = None;
+    }
+
+    fn hw_set_baud(&mut self, baud: u32) {
+        self.baud = baud;
+        let pclk2_hz = embassy_stm32::rcc::frequency::<embassy_stm32::peripherals::USART1>().0;
+        let brr = (pclk2_hz / baud.max(1200)).max(16);
+        let usart = pac::USART1;
+        usart.cr1().modify(|w| w.set_ue(false));
+        usart.brr().write(|w| w.set_brr(brr as u16));
+        usart.cr1().modify(|w| w.set_ue(true));
+    }
+
+    fn hw_try_read_byte(&mut self) -> Option<u8> {
+        let usart = pac::USART1;
+        let isr = usart.isr().read();
+        let errs = isr.0 & 0x0F;
+        if errs != 0 {
+            usart.icr().write(|w| w.0 = errs);
+        }
+        if isr.rxne() {
+            Some((usart.rdr().read().dr() & 0xFF) as u8)
+        } else {
+            None
+        }
+    }
+
+    fn hw_write_byte_blocking(&mut self, byte: u8) {
+        let usart = pac::USART1;
+        let mut spins = 0u32;
+        while !usart.isr().read().txe() && spins < 200_000 {
+            spins += 1;
+        }
+        usart.tdr().write(|w| w.set_dr(byte as u16));
+    }
+
+    fn hw_wait_tx_complete(&mut self) {
+        let usart = pac::USART1;
+        let mut spins = 0u32;
+        while !usart.isr().read().tc() && spins < 500_000 {
+            spins += 1;
+        }
+    }
+
+    fn send_envelope(&mut self, addr: u8, ctrl_byte: u8, payload: &[u8], mode: UpMode) {
+        let mut frame = [0u8; bare_commons::multibus_wire::MAX_ENVELOPE_FRAME_BYTES];
+        let Ok(n) = bare_commons::multibus_wire::encode_envelope(addr, ctrl_byte, payload, &mut frame) else {
+            return;
+        };
+        set_up_mode(mode);
+        for &b in &frame[..n] {
+            self.hw_write_byte_blocking(b);
+        }
+        self.hw_wait_tx_complete();
+        set_up_mode(UpMode::RxIdle);
+    }
+
+    fn handle_control(&mut self, frame_addr: u8, payload: &[u8]) -> bool {
+        let Some(&opcode) = payload.first() else {
+            return false;
+        };
+        match opcode {
+            mc::DISC_UNMUTE => {
+                let mode = payload.get(1).copied().unwrap_or(0);
+                if mode == 1 || self.own_addr == bare_commons::multibus_wire::ADDR_UNASSIGNED {
+                    self.muted = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            mc::DISC_BRANCH => {
+                let Some((lo, hi)) = mc::parse_disc_branch(payload) else {
+                    return false;
+                };
+                if self.muted || self.node_uid < lo || self.node_uid > hi {
+                    return false;
+                }
+                let mut reply = [0u8; 16];
+                let Ok(n) = mc::build_disc_branch_reply(
+                    self.node_uid,
+                    mc::NODE_STATE_APP,
+                    &mut reply,
+                ) else {
+                    return false;
+                };
+                self.send_envelope(
+                    self.own_addr,
+                    ctrl(CHANNEL_CONTROL, true),
+                    &reply[..n],
+                    UpMode::TxOpenDrain,
+                );
+                true
+            }
+            mc::ASSIGN_ADDR => {
+                let Some((uid, new_addr, persist)) = mc::parse_assign_addr(payload) else {
+                    return false;
+                };
+                if uid != self.node_uid
+                    || !bare_commons::multibus_wire::is_session_addr(new_addr)
+                {
+                    return false;
+                }
+                self.own_addr = new_addr;
+                self.parser.set_own_addr(new_addr);
+                self.muted = true;
+                if persist {
+                    // App-side commissioning record: the bootloader entry
+                    // path (enter_bareboot_with_node_id) hands this addr to
+                    // the bootloader mailbox on the next entry; the flash
+                    // slot itself is patched by the SWD commissioning flow.
+                    self.last_persist_request = Some(new_addr);
+                    #[cfg(feature = "bareboot")]
+                    crate::bootloader::set_active_dynamic_node_id(new_addr);
+                }
+                let mut reply = [0u8; 16];
+                let Ok(n) = mc::build_assign_addr_reply(uid, new_addr, 0, &mut reply) else {
+                    return false;
+                };
+                self.send_envelope(
+                    new_addr,
+                    ctrl(CHANNEL_CONTROL, true),
+                    &reply[..n],
+                    UpMode::TxPushPull,
+                );
+                true
+            }
+            mc::SET_BAUD => {
+                let Some(baud) = mc::parse_set_baud(payload) else {
+                    return false;
+                };
+                if baud == 0 || baud > bare_commons::multibus_wire::MAX_BAUD {
+                    return false;
+                }
+                if frame_addr != bare_commons::multibus_wire::ADDR_BROADCAST {
+                    let mut reply = [0u8; 8];
+                    if let Ok(n) = mc::build_set_baud(baud, &mut reply) {
+                        self.send_envelope(
+                            self.own_addr,
+                            ctrl(CHANNEL_CONTROL, true),
+                            &reply[..n],
+                            UpMode::TxPushPull,
+                        );
+                    }
+                }
+                self.pending_baud = Some(baud);
+                self.pending_ms = bare_commons::multibus_wire::BAUD_COMMIT_DELAY_MS;
+                true
+            }
+            mc::EMERGENCY_SILENCE => {
+                let target = payload
+                    .get(1)
+                    .copied()
+                    .unwrap_or(bare_commons::multibus_wire::ADDR_BROADCAST);
+                if target != bare_commons::multibus_wire::ADDR_BROADCAST
+                    && target != self.own_addr
+                {
+                    return false;
+                }
+                set_up_mode(UpMode::RxIdle);
+                self.parser.reset();
+                true
+            }
+            mc::PING => {
+                let mut reply = [0u8; 16];
+                let Ok(n) = mc::build_ping_reply(
+                    self.node_uid,
+                    mc::NODE_STATE_APP,
+                    self.own_addr,
+                    &mut reply,
+                ) else {
+                    return false;
+                };
+                self.send_envelope(
+                    self.own_addr,
+                    ctrl(CHANNEL_CONTROL, true),
+                    &reply[..n],
+                    UpMode::TxPushPull,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_app_channel(&mut self, payload: &[u8]) -> MultibusServiceOutcome {
+        #[cfg(feature = "bareboot")]
+        if let Some(target) = self.bootloader_target {
+            if uart_multibus_strobe(payload) {
+                crate::bootloader::enter_bareboot_with_node_id(
+                    target,
+                    self.own_addr,
+                    bare_commons::SoftResetMailbox::BUS_TYPE_UART_MULTIBUS,
+                );
+            }
+        }
+        if let Some(hook) = self.write_hook {
+            hook(payload);
+        }
+        if payload.len() < 2 {
+            return MultibusServiceOutcome::Ignored { bytes: payload.len() };
+        }
+        let applied = self.server.on_write(payload);
+        if payload.len() == 2 {
+            if applied.is_ok() {
+                let ptr = usize::from(self.server.map().pointer());
+                let extent = self.server.map().extent();
+                let requested = extent.saturating_sub(ptr).min(READ_WINDOW);
+                let mut buf = [0u8; READ_WINDOW];
+                let n = self
+                    .server
+                    .on_read(requested, &mut buf[..requested])
+                    .unwrap_or(0);
+                self.send_envelope(
+                    self.own_addr,
+                    ctrl(CHANNEL_APP, true),
+                    &buf[..n],
+                    UpMode::TxPushPull,
+                );
+                return MultibusServiceOutcome::RegisterRead { bytes: n };
+            }
+            self.send_envelope(
+                self.own_addr,
+                ctrl(CHANNEL_APP, true),
+                &[0xFF],
+                UpMode::TxPushPull,
+            );
+            return MultibusServiceOutcome::RegisterWrite {
+                bytes: payload.len(),
+                applied,
+            };
+        }
+        let status = if applied.is_ok() { 0u8 } else { 1u8 };
+        self.send_envelope(
+            self.own_addr,
+            ctrl(CHANNEL_APP, true),
+            &[status],
+            UpMode::TxPushPull,
+        );
+        MultibusServiceOutcome::RegisterWrite {
+            bytes: payload.len(),
+            applied,
+        }
+    }
+
+    /// Poll RX once (all available bytes): returns the first completed
+    /// event for this node, or `Idle`. Channel-0 frames are fully handled
+    /// internally (replies already transmitted).
+    pub fn service_once(&mut self) -> MultibusServiceOutcome {
+        loop {
+            let Some(byte) = self.hw_try_read_byte() else {
+                return MultibusServiceOutcome::Idle;
+            };
+            match self.parser.feed(byte) {
+                EnvelopeEvent::Frame => {
+                    self.revert_ms = None;
+                    let addr = self.parser.addr();
+                    let ctrl_byte = self.parser.ctrl();
+                    let mut payload =
+                        [0u8; bare_commons::multibus_wire::MAX_ENVELOPE_PAYLOAD];
+                    let plen = self.parser.payload().len();
+                    payload[..plen].copy_from_slice(self.parser.payload());
+                    return match bare_commons::multibus_wire::ctrl_channel(ctrl_byte) {
+                        CHANNEL_CONTROL => {
+                            if self.handle_control(addr, &payload[..plen]) {
+                                MultibusServiceOutcome::ControlHandled
+                            } else {
+                                MultibusServiceOutcome::Idle
+                            }
+                        }
+                        CHANNEL_APP => self.handle_app_channel(&payload[..plen]),
+                        _ => MultibusServiceOutcome::Ignored { bytes: plen },
+                    };
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// 1 ms tick (parser idle resync + baud commit/revert watchdog).
+    /// Mirrors the bootloader transport: a switched baud with no valid
+    /// envelope within [`bare_commons::multibus_wire::BAUD_REVERT_WINDOW_MS`]
+    /// reverts to 115200, retaining the address. Boot-verification only:
+    /// once a valid envelope arrives the watchdog is satisfied.
+    pub fn tick_1ms(&mut self) {
+        self.parser.on_tick_1ms();
+        if self.pending_baud.is_some() {
+            self.pending_ms = self.pending_ms.saturating_sub(1);
+            if self.pending_ms == 0 {
+                let baud = self.pending_baud.take().unwrap();
+                self.hw_set_baud(baud);
+                if baud != bare_commons::multibus_wire::BOOT_BAUD {
+                    self.revert_ms = Some(bare_commons::multibus_wire::BAUD_REVERT_WINDOW_MS);
+                }
+            }
+        } else if let Some(remaining) = self.revert_ms {
+            let left = remaining.saturating_sub(1);
+            if left == 0 {
+                self.revert_ms = None;
+                self.hw_set_baud(bare_commons::multibus_wire::BOOT_BAUD);
+            } else {
+                self.revert_ms = Some(left);
+            }
+        }
+    }
+
+    /// Release UP to floating input (e.g. before handing the bus back).
+    pub fn silence(&mut self) {
+        set_up_mode(UpMode::RxIdle);
+        self.parser.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bare_commons::{SoftResetMailbox, REQUEST_APP};
+
+    #[test]
+    fn adopt_mailbox_handoff_and_fallbacks() {
+        // Valid multibus handoff wins (addr + session baud).
+        let mb = SoftResetMailbox::new_uart_multibus(REQUEST_APP, 0x30, 1_000_000);
+        assert_eq!(adopt_mailbox(Some(&mb), 0x40, 115_200), (0x30, 1_000_000));
+
+        // Zero session baud in the mailbox means "not handed off" for baud.
+        let mb0 = SoftResetMailbox::new_uart_multibus(REQUEST_APP, 0x31, 0);
+        assert_eq!(adopt_mailbox(Some(&mb0), 0x40, 115_200), (0x31, 115_200));
+
+        // CRC-corrupted mailbox: full fallback.
+        let mut bad = mb;
+        bad.reserved[0] ^= 1;
+        assert_eq!(adopt_mailbox(Some(&bad), 0x40, 115_200), (0x40, 115_200));
+
+        // Wrong bus type: full fallback.
+        let other = SoftResetMailbox::new(REQUEST_APP, 0x30, SoftResetMailbox::BUS_TYPE_I2C);
+        assert_eq!(adopt_mailbox(Some(&other), 0x40, 115_200), (0x40, 115_200));
+
+        // No mailbox at all.
+        assert_eq!(adopt_mailbox(None, 0x40, 115_200), (0x40, 115_200));
+    }
+
+    #[test]
+    fn strobe_patterns() {
+        assert!(uart_multibus_strobe(&[0xF0]));
+        assert!(uart_multibus_strobe(&[0x63, 0xF0]));
+        assert!(uart_multibus_strobe(&[0x00, 0x63, 0xF0, 0xAA]));
+        assert!(uart_multibus_strobe(&[0x01, 0x23, 0xF0]));
+        assert!(!uart_multibus_strobe(&[0x63, 0x01]));
+        assert!(!uart_multibus_strobe(&[0xF0, 0x00]));
+        assert!(!uart_multibus_strobe(&[]));
+    }
+}
