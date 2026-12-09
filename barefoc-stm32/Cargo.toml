@@ -10,6 +10,7 @@ description = "Official STM32 hardware abstraction bridges for barefoc, ported f
 [dependencies]
 barefoc-core = { path = "../../barefoc-core", default-features = false, features = ["kinematics"] }
 embedded-hal = { workspace = true }
+embedded-can = "0.4"
 embedded-io = { workspace = true, optional = true }
 libm = { workspace = true }
 critical-section = "1.2"
@@ -51,6 +52,10 @@ multibus = ["dep:barefoc-multibus", "barefoc-multibus/control-table"]
 # register server. Feature-selected per board profile; on STM32H503 it is
 # either/or vs `multibus` (enforced in lib.rs — the app slot is full).
 uart-multibus = ["dep:barefoc-multibus", "barefoc-multibus/control-table", "dep:bareboot-helper"]
+# CAN / CAN-FD Multibus target (`Stm32CanMultibusTarget`) over embassy FDCAN,
+# including hands-free BareBoot entry preserving the node id (`BUS_TYPE_CAN`).
+# FDCAN-capable families only (STM32G4 / STM32H5).
+can-multibus = ["dep:barefoc-multibus", "barefoc-multibus/control-table", "bareboot"]
 # TMAG5273 3D magnetic angle sensor driver and AnySensor adapter.
 tmag = ["dep:tmag-rs"]
 # BareBoot handsfree entry client (interrupt masking, mailbox cookie, reset).

@@ -57,6 +57,12 @@ pub mod bus_target_spi;
 pub mod bus_target_uart;
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "uart-multibus"))]
 pub mod bus_target_uart_multibus;
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32g4", feature = "_stm32h5"),
+    feature = "can-multibus"
+))]
+pub mod bus_target_can;
 
 // STM32H503 either/or bus-target linking (uart-multibus-transport D-F): the
 // app image fills the 90,112 B slot, so `bus_target_i2c` (`multibus`) and

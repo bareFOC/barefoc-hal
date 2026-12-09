@@ -15,6 +15,8 @@ pub mod clock;
 pub mod bootloader;
 #[cfg(feature = "ch32-hal")]
 pub mod driver_6pwm;
+#[cfg(all(feature = "ch32-hal", feature = "can-multibus"))]
+pub mod bus_target_can;
 pub mod uid;
 
 #[cfg(feature = "ch32-hal")]
@@ -22,8 +24,11 @@ pub use adc::Ch32AdcPin;
 #[cfg(feature = "bareboot")]
 pub use bootloader::{
     before_reset_hook, clear_before_reset_hook, clear_boot_cookie, enter_bareboot,
-    request_bootloader_checked, target_from_sram_top, NotPresent,
+    enter_bareboot_with_node_id, request_bootloader_checked, target_from_sram_top, NotPresent,
+    MAILBOX_OFFSET_FROM_SRAM_TOP,
 };
+#[cfg(all(feature = "ch32-hal", feature = "can-multibus"))]
+pub use bus_target_can::{Ch32CanHw, Ch32CanMultibusTarget};
 #[cfg(feature = "embassy-time")]
 pub use clock::Ch32Clock;
 #[cfg(feature = "ch32-hal")]

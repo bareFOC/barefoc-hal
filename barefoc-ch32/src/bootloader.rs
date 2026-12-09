@@ -28,7 +28,14 @@
 //! inspect; it only returns [`NotPresent`] when a non-zero `flash_base` is
 //! supplied and its vector table does not look like BareBoot.
 
-use bareboot_helper::{self, BootTarget, REQUEST_BOOTLOADER};
+use bareboot_helper::{self, BootTarget, SoftResetMailbox, REQUEST_BOOTLOADER};
+
+/// Offset of the 32-byte [`SoftResetMailbox`] below the top of SRAM.
+///
+/// The CH32 BareBoot platform reserves `RAM_END-32` for the mailbox
+/// (`bareBoot/platforms/ch32v203/src/platform.rs`: `MAILBOX_ADDR`), with the
+/// boot-loop guard just above it at `RAM_END-48`.
+pub const MAILBOX_OFFSET_FROM_SRAM_TOP: u32 = 32;
 
 /// PFIC configuration register used for the WCH system reset.
 const PFIC_CFGR: *mut u32 = 0xE000_E048 as *mut u32;
@@ -113,6 +120,37 @@ pub fn enter_bareboot(target: BootTarget) -> ! {
     unsafe {
         core::ptr::write_volatile(mailbox as *mut u64, REQUEST_BOOTLOADER);
     }
+    reset_after_cookie()
+}
+
+/// Perform handsfree BareBoot entry on CH32 preserving `node_id` and `bus_type`.
+/// Never returns.
+///
+/// Unlike [`enter_bareboot`], which writes only the legacy 8-byte
+/// `REQUEST_BOOTLOADER` cookie at `sram_top - 8`, this writes the full 32-byte
+/// [`SoftResetMailbox`] at the CH32 BareBoot mailbox slot (`sram_top - 32`,
+/// `MAILBOX_ADDR` on CH32V203). The CH32 platform validates that mailbox and
+/// dispatches the boot window to the transport named by `bus_type`; the
+/// application-side CAN target passes [`bareboot_helper::BUS_TYPE_CAN`] so the
+/// bootloader re-listens on CAN with the same node id.
+///
+/// Interrupts are masked first and the optional driver-disarm hook runs before
+/// the mailbox write.
+pub fn enter_bareboot_with_node_id(target: BootTarget, node_id: u8, bus_type: u8) -> ! {
+    disable_irq_and_disarm();
+
+    let mailbox_addr = target.sram_top.saturating_sub(MAILBOX_OFFSET_FROM_SRAM_TOP) as usize;
+    let mailbox = SoftResetMailbox::new(REQUEST_BOOTLOADER, node_id, bus_type);
+    #[cfg(not(test))]
+    // SAFETY: `sram_top - 32` is the aligned, preserved SRAM mailbox slot
+    // reserved by the CH32 BareBoot platform (MAILBOX_ADDR); one volatile
+    // 32-byte store is ordered before the PFIC reset by `reset_after_cookie`.
+    unsafe {
+        core::ptr::write_volatile(mailbox_addr as *mut [u8; 32], mailbox.to_bytes());
+    }
+    #[cfg(test)]
+    let _ = (mailbox_addr, mailbox);
+
     reset_after_cookie()
 }
 
