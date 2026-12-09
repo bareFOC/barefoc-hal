@@ -520,8 +520,12 @@ impl Stm32LowSideFocAdc {
     /// back-to-back *now* (microseconds apart, one PWM instant), unlike the
     /// TRGO2-rotated regular frame whose slots are sampled at different
     /// instants/sectors and poison any cross-phase difference (BEMF ZC).
-    /// Leaves the regular group in software-trigger mode; call `init()` to
-    /// restore frame mode. Bounded spin per conversion.
+    /// Restores TRGO2 frame mode (exten/extsel + current slot + ADSTART)
+    /// before returning so callers may interleave it with `poll_sample`
+    /// frames. (Previously left the group in software mode, which silently
+    /// killed the regular frame and stalled conversions — bench-verified
+    /// 2026-12-09: BEMF loop faulted at tick 7 with ph3 frozen.)
+    /// Bounded spin per conversion.
     pub fn sample_ph3_now(&self) -> [f32; 3] {
         let adc = pac::ADC1;
         adc.cfgr().modify(|w| {
@@ -543,6 +547,14 @@ impl Stm32LowSideFocAdc {
             adc.isr().write(|w| w.set_eoc(true));
             out[i] = self.raw_to_volts(adc.dr().read().rdata());
         }
+        // Restore TRGO2-triggered regular frame mode for poll_sample().
+        adc.cfgr().modify(|w| {
+            w.set_exten(pac::adc::vals::Exten::RisingEdge);
+            w.set_extsel(EXTSEL_TIM1_TRGO2);
+            w.set_cont(false);
+        });
+        self.program_regular_slot(self.regular_slot.get() as usize);
+        adc.cr().modify(|w| w.set_adstart(true));
         out
     }
 
