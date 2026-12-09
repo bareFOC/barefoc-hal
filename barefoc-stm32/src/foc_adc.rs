@@ -81,15 +81,16 @@ pub struct LowSideFocConfig {
     /// `Update` (valley) and V7 (peak) instants short all phases to a rail and
     /// carry no BEMF information. Takes precedence over `regular_trigger_v7`.
     pub regular_trigger_oc5_mid: bool,
-    /// Coherent BEMF pair mode: the regular group converts
-    /// `[COMMON, PH_aimed]` back-to-back on each TRGO2 (OC5 mid-ramp,
-    /// PWM_ON center) trigger, reprogrammed per sector by
-    /// `set_injected_phx`. `poll_sample` then reports `common_v` = pair
-    /// COMMON and `ph_v[aim]` = pair PH (other ph slots zero), so
-    /// `ph_v[aim] - common_v` is a same-instant differential with no
-    /// rotated-frame skew and no V0 clipping (terminal sits mid-rail).
+    /// Coherent BEMF pair mode: the regular group alternates single
+    /// conversions `[COMMON, PH_aimed]` on TRGO2 (OC5 mid-ramp, PWM_ON
+    /// center) triggers, aimed per sector by `set_injected_phx`.
+    /// `poll_sample` then reports `common_v` = pair COMMON and
+    /// `ph_v[aim]` = pair PH (other ph slots zero), so
+    /// `ph_v[aim] - common_v` is a near-same-instant differential
+    /// (one PWM period apart) with no V0 clipping.
     /// Bench-verified need 2026-12-09: injected @TRGO clips negative
-    /// half-waves at ADC 0 (TRGO lands in the V0 valley).
+    /// half-waves at ADC 0 (TRGO lands in the V0 valley); a 2-conversion
+    /// sequence loses SQ1 to DR overwrite, hence alternating singles.
     pub regular_bemf_pair: bool,
 }
 
@@ -145,13 +146,14 @@ pub struct Stm32LowSideFocAdc {
     regular_raw: Cell<[u16; 4]>,
     /// `true` once all [`REGULAR_SLOTS`] slots were captured since the last reset.
     regular_valid: Cell<bool>,
-    /// Pair-mode capture stage: 0 = awaiting SQ1 (COMMON) EOC, 1 = awaiting
-    /// SQ2 (PH) EOS. H5 `DR` is overwritten per conversion, so SQ1 must be
-    /// read on its EOC before SQ2 completes.
-    pair_stage: Cell<u8>,
-    /// Pair-mode aimed phase index for SQ2 (set via `set_injected_phx`;
-    /// independent of the auto-advancing injected aim).
+    /// Pair-mode aimed phase index for the odd regular slot (set via
+    /// `set_injected_phx`; independent of the auto-advancing injected aim).
     pair_ph_idx: Cell<u8>,
+    /// Last aim actually programmed into SQR1 (255 = none programmed yet).
+    pair_prog_idx: Cell<u8>,
+    /// Pair capture stage: 0 = awaiting SQ1 (COMMON) EOC, 1 = awaiting
+    /// SQ2 (PH) EOS. Long sampling times (47.5 cyc) widen the window.
+    pair_stage: Cell<u8>,
 }
 
 impl Stm32LowSideFocAdc {
@@ -164,8 +166,9 @@ impl Stm32LowSideFocAdc {
             regular_slot: Cell::new(0),
             regular_raw: Cell::new([0; 4]),
             regular_valid: Cell::new(false),
-            pair_stage: Cell::new(0),
             pair_ph_idx: Cell::new(0),
+            pair_prog_idx: Cell::new(255),
+            pair_stage: Cell::new(0),
         }
     }
 
@@ -191,11 +194,19 @@ impl Stm32LowSideFocAdc {
 
     /// Programs the regular group for coherent pair sampling:
     /// SQ1 = COMMON, SQ2 = aimed floating phase (see `regular_bemf_pair`).
+    /// No-ops when the aim is unchanged: rewriting SQR1 every poll
+    /// iteration aborts in-flight sequences (bench 2026-12-09: SQ2 read
+    /// ~0 counts because the sequence never completed).
     fn program_regular_pair(&self) {
+        let aim = self.pair_ph_idx.get() % 3;
+        if self.pair_prog_idx.get() == aim {
+            return;
+        }
+        self.pair_prog_idx.set(aim);
         pac::ADC1.sqr1().write(|w| {
             w.set_l(1);
             w.set_sq(0, self.config.vbus_or_phx_channel);
-            w.set_sq(1, self.config.ph_channels[(self.pair_ph_idx.get() % 3) as usize]);
+            w.set_sq(1, self.config.ph_channels[aim as usize]);
         });
     }
 
@@ -270,6 +281,11 @@ impl Stm32LowSideFocAdc {
         }
     }
 
+    /// Number of rotation slots in the current regular mode.
+    fn regular_slot_count(&self) -> usize {
+        REGULAR_SLOTS
+    }
+
     /// Programs the single regular-group slot that the next `TIM1_TRGO2` edge converts.
     #[inline]
     fn program_regular_slot(&self, idx: usize) {
@@ -292,8 +308,9 @@ impl Stm32LowSideFocAdc {
         if self.config.regular_bemf_pair {
             // Two-stage capture: DR is overwritten by SQ2, so SQ1 (COMMON)
             // must be read on its EOC before SQ2 completes; SQ2 (PH) is
-            // read on EOS. If EOS arrives without the SQ1 stage (missed
-            // EOC), drop the cycle and keep the previous pair.
+            // read on EOS. Long sampling times (47.5 cyc, set in init)
+            // widen the EOC->EOS window to ~1 us for the poll loop.
+            // If EOS arrives without the SQ1 stage, drop the cycle.
             let isr = adc.isr().read();
             if self.pair_stage.get() == 0 {
                 if isr.eoc() && !isr.eos() {
@@ -331,13 +348,14 @@ impl Stm32LowSideFocAdc {
             w.set_eos(true);
         });
 
-        let idx = (self.regular_slot.get() as usize) % REGULAR_SLOTS;
+        let slots = self.regular_slot_count();
+        let idx = (self.regular_slot.get() as usize) % slots;
         let raw = adc.dr().read().rdata();
         let mut frame = self.regular_raw.get();
         frame[idx] = raw;
         self.regular_raw.set(frame);
 
-        let next = (idx + 1) % REGULAR_SLOTS;
+        let next = (idx + 1) % slots;
         self.regular_slot.set(next as u8);
         self.regular_valid.set(next == 0);
         self.program_regular_slot(next);
@@ -468,6 +486,25 @@ impl Stm32LowSideFocAdc {
                     w.set_dmaen(false);
                 });
                 if self.config.regular_bemf_pair {
+                    self.pair_prog_idx.set(255);
+                    self.pair_stage.set(0);
+                    // Long sampling on COMMON/PH divider channels: settles
+                    // high-impedance dividers and widens the pair capture
+                    // window (see service_regular pair branch).
+                    use pac::adc::vals::SampleTime;
+                    let smpr = |reg: usize, ch: u8| {
+                        if ch < 10 {
+                            pac::ADC1.smpr(reg).modify(|w| w.set_smp(ch as usize, SampleTime::Cycles475));
+                        }
+                    };
+                    smpr(0, self.config.vbus_or_phx_channel);
+                    for &ch in &self.config.ph_channels {
+                        if ch < 10 {
+                            pac::ADC1.smpr(0).modify(|w| w.set_smp(ch as usize, SampleTime::Cycles475));
+                        } else {
+                            pac::ADC1.smpr(1).modify(|w| w.set_smp((ch - 10) as usize, SampleTime::Cycles475));
+                        }
+                    }
                     self.program_regular_pair();
                 } else {
                     self.program_regular_slot(0);
@@ -640,6 +677,63 @@ impl Stm32LowSideFocAdc {
         self.program_regular_slot(self.regular_slot.get() as usize);
         adc.cr().modify(|w| w.set_adstart(true));
         out
+    }
+
+    /// Diagnostic: count regular-group EOC/EOS edges over a timed window of
+    /// TIM1 update periods with NO software ADSTART kicks and no
+    /// `service_regular` calls — i.e. hardware-trigger (TRGO2) activity
+    /// only. Returns `(eos_edges, eoc_edges, periods, mms, mms2, oc5m,
+    /// cc5e, ccr5, arr, exten, extsel)`. Caller must have run `init()`
+    /// (which issues one initial ADSTART) and left TIM1 running.
+    /// Bench use 2026-12-09: pair-mode frame stayed stale from init,
+    /// suspecting the OC5 hardware trigger path (legacy rotation mode
+    /// self-clocked via software ADSTART, masking a dead HW trigger).
+    pub fn diag_regular_trigger(&self, periods: u32) -> (u32, u32, u32, u8, u8, u8, u32, u32, u8, u8, u32) {
+        let adc = pac::ADC1;
+        adc.isr().write(|w| {
+            w.set_eoc(true);
+            w.set_eos(true);
+        });
+        pac::TIM1.sr().modify(|w| w.set_uif(false));
+        let mut eos_edges = 0u32;
+        let mut eoc_edges = 0u32;
+        let mut prev_eos = false;
+        let mut prev_eoc = false;
+        let mut ovf = 0u32;
+        while ovf < periods {
+            let isr = adc.isr().read();
+            let eos = isr.eos();
+            let eoc = isr.eoc();
+            if eos && !prev_eos {
+                eos_edges += 1;
+                // Clear-on-edge: ISR flags are sticky; without clearing,
+                // the edge detector saturates at 1.
+                adc.isr().write(|w| w.set_eos(true));
+            }
+            if eoc && !prev_eoc {
+                eoc_edges += 1;
+                adc.isr().write(|w| w.set_eoc(true));
+            }
+            prev_eos = eos && !eos;
+            prev_eoc = eoc && !eoc;
+            if pac::TIM1.sr().read().uif() {
+                pac::TIM1.sr().modify(|w| w.set_uif(false));
+                ovf += 1;
+            }
+        }
+        (
+            eos_edges,
+            eoc_edges,
+            ovf,
+            pac::TIM1.cr2().read().mms() as u8,
+            pac::TIM1.cr2().read().mms2() as u8,
+            pac::TIM1.ccmr3().read().ocm(0) as u8,
+            pac::TIM1.ccr5().read().ccr() as u32,
+            pac::TIM1.arr().read().arr() as u32,
+            adc.cfgr().read().exten() as u8,
+            adc.cfgr().read().extsel() as u8,
+            pac::TIM1.ccer().read().cce(4) as u8 as u32,
+        )
     }
 
     /// Blocks (bounded spin) until the next `TIM1_TRGO` injected frame completes and
