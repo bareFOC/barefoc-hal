@@ -591,22 +591,34 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     /// from the RX ring into `write_buf` and clear `STOPF` immediately in P0,
     /// deferring hook/register-server application to [`apply_staged_write_frame`]
     /// in P1. Returns `true` if a frame was staged.
+    #[inline(never)]
+    fn clear_isr_flag<R: I2cTargetRegs>(mask: u32) {
+        let regs = R::target_regs();
+        regs.icr().write(|w| w.0 = mask);
+        for _ in 0..64 {
+            if (regs.isr().read().0 & mask) == 0 {
+                break;
+            }
+        }
+    }
+
     pub fn stage_write_frame<R: I2cTargetRegs>(&mut self) -> bool {
         let regs = R::target_regs();
         let isr = regs.isr().read();
         if !isr.stopf() || self.phase != PumpPhase::WriteInFlight || self.rx_buffered() <= 2 {
             return false;
         }
-        regs.icr().write(|w| w.set_stopcf(true));
-        for _ in 0..64 {
-            if !regs.isr().read().stopf() {
-                break;
-            }
-        }
+        Self::clear_isr_flag::<R>(1 << 5);
         if self.tx_active {
             self.clear_tx_staging::<R>();
         }
         self.phase = PumpPhase::Idle;
+        self.pending_write_len = self.drain_rx_to_write_buf();
+        true
+    }
+
+    #[inline(never)]
+    fn drain_rx_to_write_buf(&mut self) -> usize {
         let mut bytes = 0usize;
         while bytes < self.write_buf.len() {
             match self.rx_pop() {
@@ -618,8 +630,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             }
         }
         while self.rx_pop().is_some() {}
-        self.pending_write_len = bytes;
-        true
+        bytes
     }
 
     /// Apply a write frame previously staged by [`stage_write_frame`].
@@ -639,17 +650,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     /// Frames longer than the staging buffer keep the old drain semantics
     /// (first [`WRITE_BUF_LEN`] bytes applied, remainder discarded).
     fn apply_rx_frame<R: I2cTargetRegs>(&mut self) -> Result<ServiceOutcome, Error> {
-        let mut bytes = 0usize;
-        while bytes < self.write_buf.len() {
-            match self.rx_pop() {
-                Some(b) => {
-                    self.write_buf[bytes] = b;
-                    bytes += 1;
-                }
-                None => break,
-            }
-        }
-        while self.rx_pop().is_some() {}
+        let bytes = self.drain_rx_to_write_buf();
         self.process_write_buf::<R>(bytes)
     }
 
@@ -696,6 +697,9 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             }
             // Rejected phase: consumed, error kept visible to the app.
             Err(error) => {
+                if self.tx_active {
+                    self.clear_tx_staging::<R>();
+                }
                 log_error!("i2c target: server rejected write phase (bytes={})", bytes);
                 Ok(ServiceOutcome::WriteRejected { bytes, error })
             }
@@ -706,6 +710,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     /// clock-out by the pump ISR. Returns the preliminary `ReadPhase`
     /// (`delivered: 0`); the delivered count is finalized by
     /// `finalize_read` at STOPF/NACKF or a superseding repeated START.
+    #[inline(never)]
     fn prefill_read<R: I2cTargetRegs>(&mut self) -> Result<ServiceOutcome, Error> {
         // Prefill policy (module docs): bounded by the map extent from the
         // latched pointer, so on_read cannot fail — BufferTooSmall is
@@ -819,14 +824,18 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             return ServiceOutcome::ReadPhase { requested, delivered: 0 };
         }
         if delivered < requested {
-            // Short master: reposition the register pointer so the *next*
-            // read transaction continues the byte stream exactly where this
-            // one ended (pointer-only phase). Only when the pointer is still
-            // the one this read was prefetched from: a delayed finalization
-            // must never clobber a pointer latched by a newer transaction.
+            // Short master: reposition the register pointer and prefill the
+            // next window into TXDR so a following standalone ADDR(Read)
+            // does not underrun in NOSTRETCH mode.
             let next = self.tx_ptr + delivered;
-            if next < self.tx_extent && usize::from(self.server.map().pointer()) == self.tx_ptr {
-                let _ = self.server.on_write(&[next as u8]);
+            if next < self.tx_extent
+                && usize::from(self.server.map().pointer()) == self.tx_ptr + requested
+            {
+                let ptr_bytes = [(next >> 8) as u8, next as u8];
+                if self.server.on_write(&ptr_bytes).is_ok() {
+                    let _ = self.prefill_read::<R>();
+                    return ServiceOutcome::ReadPhase { requested, delivered };
+                }
             }
         }
         self.clear_tx_staging::<R>();
@@ -877,6 +886,10 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
         // In NOSTRETCH mode, OVR latches on TX underrun when a master clocks
         // a read before TXDR is loaded; clear OVRCF without resetting the bus.
         if isr.ovr() {
+            if (isr.0 & (1 << 16)) == 0 {
+                self.rx_head = self.rx_tail;
+                self.phase = PumpPhase::Idle;
+            }
             regs.icr().write(|w| w.set_ovrcf(true));
         }
         let bus_err = isr.berr() || isr.arlo() || isr.pecerr() || isr.timeout();
@@ -888,6 +901,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             // context until the watchdog resets the chip — observed on
             // hardware after a bootloader->app takeover glitch latched BERR.
             regs.icr().write(|w| w.0 = 0xFFFF_FFFF);
+            self.rx_head = self.rx_tail;
             return Ok(ServiceOutcome::Idle);
         }
 
@@ -902,12 +916,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 return Err(Error::Bus(i2c::Error::Bus));
             }
             let read_dir = isr.dir() == pac::i2c::vals::Dir::Read;
-            regs.icr().write(|w| w.set_addrcf(true));
-            for _ in 0..64 {
-                if !regs.isr().read().addr() {
-                    break;
-                }
-            }
+            Self::clear_isr_flag::<R>(1 << 3);
             if read_dir && self.phase == PumpPhase::WriteInFlight {
                 // Repeated START terminates a write phase (pointer latch).
                 // If `speculative_prefill_from_rx2` already staged TXDR + tx_ring
@@ -928,9 +937,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                     return Ok(ServiceOutcome::WritePhase { bytes });
                 }
                 let write_outcome = self.apply_rx_frame::<R>()?;
-                if !self.tx_active {
-                    let _ = self.prefill_read::<R>()?;
-                }
+                let _ = self.prefill_read::<R>()?;
                 self.tx_fresh = false;
                 return Ok(write_outcome);
             }
@@ -956,41 +963,23 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
         }
 
         if isr.stopf() {
-            regs.icr().write(|w| w.set_stopcf(true));
-            for _ in 0..64 {
-                if !regs.isr().read().stopf() {
-                    break;
-                }
-            }
-            if self.tx_active {
-                // If this STOPF ends a WriteInFlight: for a >2-byte write
-                // (actual register write, not a 2-byte pointer latch), drop
-                // any speculative TX state before applying the RX frame.
-                let was_write = self.phase == PumpPhase::WriteInFlight;
-                if was_write && self.rx_buffered() > 2 {
-                    self.clear_tx_staging::<R>();
-                    self.phase = PumpPhase::Idle;
-                    return self.apply_rx_frame::<R>();
-                }
-                let outcome = self.finalize_read::<R>();
-                if was_write {
-                    self.phase = PumpPhase::Idle;
-                    return self.apply_rx_frame::<R>();
-                }
-                return Ok(outcome);
-            }
+            Self::clear_isr_flag::<R>(1 << 5);
             if self.phase == PumpPhase::WriteInFlight {
+                if self.tx_active {
+                    if self.rx_buffered() > 2 {
+                        self.clear_tx_staging::<R>();
+                    } else {
+                        let _ = self.finalize_read::<R>();
+                    }
+                }
                 self.phase = PumpPhase::Idle;
                 return self.apply_rx_frame::<R>();
             }
-        }
-        if isr.nackf() {
-            regs.icr().write(|w| w.set_nackcf(true));
-            for _ in 0..64 {
-                if !regs.isr().read().nackf() {
-                    break;
-                }
+            if self.tx_active {
+                return Ok(self.finalize_read::<R>());
             }
+        } else if isr.nackf() {
+            Self::clear_isr_flag::<R>(1 << 4);
             if self.tx_active {
                 return Ok(self.finalize_read::<R>());
             }
