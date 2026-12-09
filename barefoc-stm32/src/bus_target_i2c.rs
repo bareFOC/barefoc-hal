@@ -543,6 +543,12 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             return;
         }
         let regs = R::target_regs();
+        let isr0 = regs.isr().read().0;
+        // Whenever a new Write ADDR is pending, discard any orphaned bytes
+        // from a prior incomplete transaction before draining the new RXDR.
+        if (isr0 & ((1 << 3) | (1 << 16))) == (1 << 3) {
+            self.rx_head = self.rx_tail;
+        }
         let mut guard = 0u32;
         while regs.isr().read().rxne() && guard < 300 {
             let b = regs.rxdr().read().rxdata();
@@ -823,6 +829,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             });
             return ServiceOutcome::ReadPhase { requested, delivered: 0 };
         }
+        let mut clear = true;
         if delivered < requested {
             // Short master: reposition the register pointer and prefill the
             // next window into TXDR so a following standalone ADDR(Read)
@@ -834,11 +841,13 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 let ptr_bytes = [(next >> 8) as u8, next as u8];
                 if self.server.on_write(&ptr_bytes).is_ok() {
                     let _ = self.prefill_read::<R>();
-                    return ServiceOutcome::ReadPhase { requested, delivered };
+                    clear = false;
                 }
             }
         }
-        self.clear_tx_staging::<R>();
+        if clear {
+            self.clear_tx_staging::<R>();
+        }
         ServiceOutcome::ReadPhase { requested, delivered }
     }
 
@@ -917,7 +926,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             }
             let read_dir = isr.dir() == pac::i2c::vals::Dir::Read;
             Self::clear_isr_flag::<R>(1 << 3);
-            if read_dir && self.phase == PumpPhase::WriteInFlight {
+            if read_dir && (self.phase == PumpPhase::WriteInFlight || self.rx_head != self.rx_tail) {
                 // Repeated START terminates a write phase (pointer latch).
                 // If `speculative_prefill_from_rx2` already staged TXDR + tx_ring
                 // for this 2-byte pointer, consume the RX ring and keep the
@@ -925,15 +934,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 self.phase = PumpPhase::Idle;
                 if self.tx_fresh && self.rx_buffered() == 2 {
                     self.tx_fresh = false;
-                    let mut bytes = 0usize;
-                    while bytes < 2 {
-                        if let Some(b) = self.rx_pop() {
-                            self.write_buf[bytes] = b;
-                            bytes += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    let bytes = self.drain_rx_to_write_buf();
                     return Ok(ServiceOutcome::WritePhase { bytes });
                 }
                 let write_outcome = self.apply_rx_frame::<R>()?;
