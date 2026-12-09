@@ -784,17 +784,36 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
     /// policy and report the delivered count.
     fn finalize_read<R: I2cTargetRegs>(&mut self) -> ServiceOutcome {
         let requested = self.tx_requested;
-        let delivered = self.tx_sent.min(requested);
+        let regs = R::target_regs();
+        // `tx_sent` counts bytes written to TXDR. When TXDR is still occupied
+        // at finalization, that last write was never clocked out by the
+        // master and must not be counted as delivered. This is exactly the
+        // pointer-write-then-STOP case: the speculative prefill loaded byte 0
+        // but no read phase followed, and the old `tx_sent` count made the
+        // pointer advance by one for a read that never happened.
+        let unclocked = if regs.isr().read().txe() { 0 } else { 1 };
+        let delivered = self.tx_sent.saturating_sub(unclocked).min(requested);
+        if delivered == 0 {
+            // Nothing reached the wire: keep the staged window armed for the
+            // read transaction that normally follows the pointer write. A
+            // subsequent write address finalizes/re-stages it, so the staged
+            // bytes can never be served against a stale pointer.
+            cortex_m::interrupt::free(|_| {
+                regs.icr().write(|w| w.set_nackcf(true));
+            });
+            return ServiceOutcome::ReadPhase { requested, delivered: 0 };
+        }
         if delivered < requested {
             // Short master: reposition the register pointer so the *next*
             // read transaction continues the byte stream exactly where this
-            // one ended (pointer-only phase).
+            // one ended (pointer-only phase). Only when the pointer is still
+            // the one this read was prefetched from: a delayed finalization
+            // must never clobber a pointer latched by a newer transaction.
             let next = self.tx_ptr + delivered;
-            if next < self.tx_extent {
+            if next < self.tx_extent && usize::from(self.server.map().pointer()) == self.tx_ptr {
                 let _ = self.server.on_write(&[next as u8]);
             }
         }
-        let regs = R::target_regs();
         cortex_m::interrupt::free(|_| {
             regs.cr1().modify(|w| w.set_txie(false));
             self.tx_head = self.tx_tail;
