@@ -75,6 +75,12 @@ pub struct LowSideFocConfig {
     /// Trigger the regular (`COMMON`/`PH_A/B/C`) group on `TIM1_TRGO2 = CompareOc4`
     /// (strict V7) instead of `Update`. Default `false` preserves the legacy path.
     pub regular_trigger_v7: bool,
+    /// Trigger the regular group on `TIM1_TRGO2 = CompareOc5` with `CCR5 = ARR/2`
+    /// (mid-ramp-up instant, inside the active vector). This is the sampling
+    /// instant at which a tri-stated phase actually floats at its BEMF; the
+    /// `Update` (valley) and V7 (peak) instants short all phases to a rail and
+    /// carry no BEMF information. Takes precedence over `regular_trigger_v7`.
+    pub regular_trigger_oc5_mid: bool,
 }
 
 impl Default for LowSideFocConfig {
@@ -92,6 +98,7 @@ impl Default for LowSideFocConfig {
             r_ds_on_tempco_per_c: 0.0039,
             junction_temp_c: 25.0,
             regular_trigger_v7: false,
+            regular_trigger_oc5_mid: false,
         }
     }
 }
@@ -146,6 +153,16 @@ impl Stm32LowSideFocAdc {
     #[inline]
     pub const fn profile(&self) -> SampleProfile {
         self.profile
+    }
+
+    /// Aim the injected-group PHX slot (JSQ3) at a specific phase for the
+    /// next frame (takes effect on the following `poll_sample` read, which
+    /// returns that phase's terminal voltage in `ph_float_v`). Used by BEMF
+    /// commutation loops to sample the truly-floating phase coherently at
+    /// the TRGO instant instead of the free-rotating slot.
+    #[inline]
+    pub fn set_injected_phx(&self, idx: u8) {
+        self.injected_phx.set(idx % 3);
     }
 
     /// Returns the phase whose terminal voltage is sampled by the injected group.
@@ -323,7 +340,22 @@ impl Stm32LowSideFocAdc {
                 });
             }
             SampleProfile::LowSideFoc => {
-                let mms2 = if self.config.regular_trigger_v7 {
+                let mms2 = if self.config.regular_trigger_oc5_mid {
+                    // Mid-ramp-up compare (CCR5 = ARR/2): inside the active
+                    // vector, where a tri-stated phase floats at its BEMF.
+                    // CC5E must be set for OC5REF to reach the TRGO2 mux
+                    // (bench-verified 2026-12-08: without it the regular
+                    // group never triggers and Vbus/PH telemetry reads 0).
+                    pac::TIM1.ccr5().write(|w| w.set_ccr((arr / 2).max(1)));
+                    pac::TIM1.ccer().modify(|w| w.set_cce(4, true));
+                    // OC5M=Toggle (n=0 -> CH5 in CCMR3): OC5REF pulses on
+                    // compare match. Default Frozen would never toggle.
+                    pac::TIM1.ccmr3().modify(|w| {
+                        w.set_ocm(0, pac::timer::vals::Ocm::Toggle);
+                        w.set_ocpe(0, false);
+                    });
+                    pac::timer::vals::Mms2::CompareOc5
+                } else if self.config.regular_trigger_v7 {
                     pac::timer::vals::Mms2::CompareOc4 // strict V7 regular frame
                 } else {
                     pac::timer::vals::Mms2::Update
@@ -482,6 +514,36 @@ impl Stm32LowSideFocAdc {
             ph_v,
             ph_float_v,
         })
+    }
+
+    /// Coherent three-phase terminal sample: software-triggers PH_A/B/C
+    /// back-to-back *now* (microseconds apart, one PWM instant), unlike the
+    /// TRGO2-rotated regular frame whose slots are sampled at different
+    /// instants/sectors and poison any cross-phase difference (BEMF ZC).
+    /// Leaves the regular group in software-trigger mode; call `init()` to
+    /// restore frame mode. Bounded spin per conversion.
+    pub fn sample_ph3_now(&self) -> [f32; 3] {
+        let adc = pac::ADC1;
+        adc.cfgr().modify(|w| {
+            w.set_exten(pac::adc::vals::Exten::Disabled);
+            w.set_cont(false);
+        });
+        let mut out = [0.0f32; 3];
+        for (i, &ch) in self.config.ph_channels.iter().enumerate() {
+            adc.sqr1().write(|w| {
+                w.set_l(0);
+                w.set_sq(0, ch);
+            });
+            adc.cr().modify(|w| w.set_adstart(true));
+            let mut spins = 0u32;
+            while !adc.isr().read().eoc() && spins < 100_000 {
+                spins += 1;
+                core::hint::spin_loop();
+            }
+            adc.isr().write(|w| w.set_eoc(true));
+            out[i] = self.raw_to_volts(adc.dr().read().rdata());
+        }
+        out
     }
 
     /// Blocks (bounded spin) until the next `TIM1_TRGO` injected frame completes and
