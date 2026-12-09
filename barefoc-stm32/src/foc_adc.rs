@@ -81,6 +81,16 @@ pub struct LowSideFocConfig {
     /// `Update` (valley) and V7 (peak) instants short all phases to a rail and
     /// carry no BEMF information. Takes precedence over `regular_trigger_v7`.
     pub regular_trigger_oc5_mid: bool,
+    /// Coherent BEMF pair mode: the regular group converts
+    /// `[COMMON, PH_aimed]` back-to-back on each TRGO2 (OC5 mid-ramp,
+    /// PWM_ON center) trigger, reprogrammed per sector by
+    /// `set_injected_phx`. `poll_sample` then reports `common_v` = pair
+    /// COMMON and `ph_v[aim]` = pair PH (other ph slots zero), so
+    /// `ph_v[aim] - common_v` is a same-instant differential with no
+    /// rotated-frame skew and no V0 clipping (terminal sits mid-rail).
+    /// Bench-verified need 2026-12-09: injected @TRGO clips negative
+    /// half-waves at ADC 0 (TRGO lands in the V0 valley).
+    pub regular_bemf_pair: bool,
 }
 
 impl Default for LowSideFocConfig {
@@ -99,6 +109,7 @@ impl Default for LowSideFocConfig {
             junction_temp_c: 25.0,
             regular_trigger_v7: false,
             regular_trigger_oc5_mid: false,
+            regular_bemf_pair: false,
         }
     }
 }
@@ -134,6 +145,13 @@ pub struct Stm32LowSideFocAdc {
     regular_raw: Cell<[u16; 4]>,
     /// `true` once all [`REGULAR_SLOTS`] slots were captured since the last reset.
     regular_valid: Cell<bool>,
+    /// Pair-mode capture stage: 0 = awaiting SQ1 (COMMON) EOC, 1 = awaiting
+    /// SQ2 (PH) EOS. H5 `DR` is overwritten per conversion, so SQ1 must be
+    /// read on its EOC before SQ2 completes.
+    pair_stage: Cell<u8>,
+    /// Pair-mode aimed phase index for SQ2 (set via `set_injected_phx`;
+    /// independent of the auto-advancing injected aim).
+    pair_ph_idx: Cell<u8>,
 }
 
 impl Stm32LowSideFocAdc {
@@ -146,6 +164,8 @@ impl Stm32LowSideFocAdc {
             regular_slot: Cell::new(0),
             regular_raw: Cell::new([0; 4]),
             regular_valid: Cell::new(false),
+            pair_stage: Cell::new(0),
+            pair_ph_idx: Cell::new(0),
         }
     }
 
@@ -163,6 +183,20 @@ impl Stm32LowSideFocAdc {
     #[inline]
     pub fn set_injected_phx(&self, idx: u8) {
         self.injected_phx.set(idx % 3);
+        if self.config.regular_bemf_pair {
+            self.pair_ph_idx.set(idx % 3);
+            self.program_regular_pair();
+        }
+    }
+
+    /// Programs the regular group for coherent pair sampling:
+    /// SQ1 = COMMON, SQ2 = aimed floating phase (see `regular_bemf_pair`).
+    fn program_regular_pair(&self) {
+        pac::ADC1.sqr1().write(|w| {
+            w.set_l(1);
+            w.set_sq(0, self.config.vbus_or_phx_channel);
+            w.set_sq(1, self.config.ph_channels[(self.pair_ph_idx.get() % 3) as usize]);
+        });
     }
 
     /// Returns the phase whose terminal voltage is sampled by the injected group.
@@ -255,6 +289,40 @@ impl Stm32LowSideFocAdc {
             return;
         }
         let adc = pac::ADC1;
+        if self.config.regular_bemf_pair {
+            // Two-stage capture: DR is overwritten by SQ2, so SQ1 (COMMON)
+            // must be read on its EOC before SQ2 completes; SQ2 (PH) is
+            // read on EOS. If EOS arrives without the SQ1 stage (missed
+            // EOC), drop the cycle and keep the previous pair.
+            let isr = adc.isr().read();
+            if self.pair_stage.get() == 0 {
+                if isr.eoc() && !isr.eos() {
+                    let raw_common = adc.dr().read().rdata();
+                    adc.isr().write(|w| w.set_eoc(true));
+                    let mut frame = self.regular_raw.get();
+                    frame[0] = raw_common;
+                    self.regular_raw.set(frame);
+                    self.pair_stage.set(1);
+                } else if isr.eos() {
+                    adc.isr().write(|w| {
+                        w.set_eos(true);
+                        w.set_eoc(true);
+                    });
+                }
+            } else if isr.eos() {
+                let raw_ph = adc.dr().read().rdata();
+                adc.isr().write(|w| {
+                    w.set_eos(true);
+                    w.set_eoc(true);
+                });
+                let mut frame = self.regular_raw.get();
+                frame[1] = raw_ph;
+                self.regular_raw.set(frame);
+                self.regular_valid.set(true);
+                self.pair_stage.set(0);
+            }
+            return;
+        }
         if !adc.isr().read().eoc() {
             return;
         }
@@ -399,7 +467,11 @@ impl Stm32LowSideFocAdc {
                     w.set_ovrmod(true);
                     w.set_dmaen(false);
                 });
-                self.program_regular_slot(0);
+                if self.config.regular_bemf_pair {
+                    self.program_regular_pair();
+                } else {
+                    self.program_regular_slot(0);
+                }
                 adc.cr().modify(|w| w.set_adstart(true));
             }
         }
@@ -466,6 +538,18 @@ impl Stm32LowSideFocAdc {
         let i_beta = (ia + 2.0 * ib) * 0.577_350_26;
 
         let (v_bus, i_float, common_v, ph_v, ph_float_v) = match self.profile {
+            SampleProfile::LowSideFoc if self.config.regular_bemf_pair => {
+                // Coherent pair: frame[0] = COMMON, frame[1] = aimed PH,
+                // converted back-to-back on the same TRGO2 edge.
+                let frame = self.regular_raw.get();
+                let common_v = self.raw_to_volts(frame[0]);
+                let aim = (self.pair_ph_idx.get() % 3) as usize;
+                let mut ph_v = [0.0f32; 3];
+                ph_v[aim] = self.raw_to_volts(frame[1]);
+                let i_float = [ia, ib, ic][(self.injected_phx.get() % 3) as usize];
+                let ph_float_v = ph_v[aim];
+                (common_v, i_float, common_v, ph_v, ph_float_v)
+            }
             SampleProfile::LowSideFoc => {
                 let frame = self.regular_raw.get();
                 let common_v = self.raw_to_volts(frame[0]);
