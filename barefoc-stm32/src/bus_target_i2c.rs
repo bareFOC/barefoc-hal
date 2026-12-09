@@ -604,7 +604,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             }
         }
         if self.tx_active {
-            let _ = self.finalize_read::<R>();
+            self.clear_tx_staging::<R>();
         }
         self.phase = PumpPhase::Idle;
         let mut bytes = 0usize;
@@ -779,6 +779,21 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
         }
     }
 
+    #[inline(never)]
+    fn clear_tx_staging<R: I2cTargetRegs>(&mut self) {
+        let regs = R::target_regs();
+        cortex_m::interrupt::free(|_| {
+            regs.cr1().modify(|w| w.set_txie(false));
+            self.tx_head = self.tx_tail;
+            flush_hw_txdr::<R>();
+            regs.icr().write(|w| w.set_nackcf(true));
+        });
+        self.tx_active = false;
+        self.tx_requested = 0;
+        self.tx_sent = 0;
+        self.tx_fresh = false;
+    }
+
     /// Finalize the in-flight read at STOPF/NACKF (or a superseding repeated
     /// START): re-latch the pointer for a short master per the prefill
     /// policy and report the delivered count.
@@ -814,16 +829,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 let _ = self.server.on_write(&[next as u8]);
             }
         }
-        cortex_m::interrupt::free(|_| {
-            regs.cr1().modify(|w| w.set_txie(false));
-            self.tx_head = self.tx_tail;
-            flush_hw_txdr::<R>();
-            regs.icr().write(|w| w.set_nackcf(true));
-        });
-        self.tx_active = false;
-        self.tx_requested = 0;
-        self.tx_sent = 0;
-        self.tx_fresh = false;
+        self.clear_tx_staging::<R>();
         ServiceOutcome::ReadPhase { requested, delivered }
     }
 
@@ -943,7 +949,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 return self.prefill_read::<R>();
             }
             if self.tx_active {
-                let _ = self.finalize_read::<R>();
+                self.clear_tx_staging::<R>();
             }
             self.phase = PumpPhase::WriteInFlight;
             return Ok(ServiceOutcome::Idle);
@@ -957,10 +963,15 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 }
             }
             if self.tx_active {
-                // If this STOPF ends a WriteInFlight (e.g. a >2-byte write
-                // after speculative prefill), drop the speculative TX state
-                // and apply the RX frame.
+                // If this STOPF ends a WriteInFlight: for a >2-byte write
+                // (actual register write, not a 2-byte pointer latch), drop
+                // any speculative TX state before applying the RX frame.
                 let was_write = self.phase == PumpPhase::WriteInFlight;
+                if was_write && self.rx_buffered() > 2 {
+                    self.clear_tx_staging::<R>();
+                    self.phase = PumpPhase::Idle;
+                    return self.apply_rx_frame::<R>();
+                }
                 let outcome = self.finalize_read::<R>();
                 if was_write {
                     self.phase = PumpPhase::Idle;
