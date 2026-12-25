@@ -77,11 +77,26 @@ pub enum MultibusServiceOutcome {
 /// may legitimately never return, e.g. a bootloader-entry hook).
 pub type WriteFrameHook = fn(&[u8]);
 
-/// GPIOA.. registers for UP-pin (PB6) mode switching (raw offsets, like the
-/// STM32H503 bootloader HAL; PB6 is fixed by the H5 multibus profile).
-const GPIOB_BASE: u32 = 0x4202_0400;
-const UP_PIN: u32 = 6;
-const DOWN_PIN: u32 = 7;
+/// GPIO block base for the active STM32 family (each port is 0x400 apart).
+#[cfg(feature = "_stm32h5")]
+const GPIO_BASE: u32 = 0x4202_0000;
+#[cfg(feature = "_stm32g4")]
+const GPIO_BASE: u32 = 0x4800_0000;
+
+fn gpio_port_base(port: char) -> u32 {
+    GPIO_BASE + ((port.to_ascii_uppercase() as u32) - ('A' as u32)) * 0x0400
+}
+
+fn enable_gpio_clock(port: char) {
+    let _ = port;
+    // SAFETY: RCC AHB2ENR clock-gates every GPIO port used here; enabling a
+    // few extra ports is harmless in a boot-time one-shot init.
+    pac::RCC.ahb2enr().modify(|w| {
+        w.set_gpioaen(true);
+        w.set_gpioben(true);
+        w.set_gpiocen(true);
+    });
+}
 
 /// Adopt `(addr, baud)` from a CRC-valid UART Multibus mailbox handoff,
 /// else the supplied fallbacks. Pure logic (host-testable in principle):
@@ -142,15 +157,80 @@ enum UpMode {
     TxPushPull,
 }
 
-fn set_up_mode(mode: UpMode) {
-    let moder = GPIOB_BASE as *mut u32;
-    let otyper = (GPIOB_BASE + 0x04) as *mut u32;
-    let ospeedr = (GPIOB_BASE + 0x08) as *mut u32;
-    let pupdr = (GPIOB_BASE + 0x0C) as *mut u32;
-    let afr0 = (GPIOB_BASE + 0x20) as *mut u32;
-    let shift2 = UP_PIN * 2;
-    // SAFETY: GPIOB is clock-enabled in `new`; every access touches only
-    // PB6's field. PUPDR is always cleared for UP (floating-only RxIdle).
+fn configure_af_pin(port: char, pin: u8, af: u8) {
+    let base = gpio_port_base(port);
+    let moder = base as *mut u32;
+    let ospeedr = (base + 0x08) as *mut u32;
+    let pupdr = (base + 0x0C) as *mut u32;
+    let afr = (base + if pin < 8 { 0x20 } else { 0x24 }) as *mut u32;
+    let shift2 = (pin as u32) * 2;
+    let shift4 = ((pin % 8) as u32) * 4;
+    // SAFETY: registers of a clock-enabled GPIO port; every access touches
+    // only this pin's MODER/OSPEEDR/PUPDR/AFR field.
+    unsafe {
+        core::ptr::write_volatile(
+            pupdr,
+            core::ptr::read_volatile(pupdr) & !(0x03 << shift2),
+        );
+        core::ptr::write_volatile(
+            ospeedr,
+            (core::ptr::read_volatile(ospeedr) & !(0x03 << shift2)) | (0x01 << shift2),
+        );
+        core::ptr::write_volatile(
+            afr,
+            (core::ptr::read_volatile(afr) & !(0x0F << shift4)) | ((af as u32) << shift4),
+        );
+        core::ptr::write_volatile(
+            moder,
+            (core::ptr::read_volatile(moder) & !(0x03 << shift2)) | (0x02 << shift2),
+        );
+    }
+}
+
+/// Configure and park a push-pull output at the idle (receive) level of an
+/// active-high or active-low DE pin.
+fn configure_output_pin(port: char, pin: u8, active_low: bool) {
+    let base = gpio_port_base(port);
+    let moder = base as *mut u32;
+    let pupdr = (base + 0x0C) as *mut u32;
+    let bsrr = (base + 0x18) as *mut u32;
+    let shift2 = (pin as u32) * 2;
+    let idle_high = active_low;
+    // SAFETY: registers of a clock-enabled GPIO port; BSRR is atomic and only
+    // this pin's MODER/PUPDR fields are rewritten.
+    unsafe {
+        core::ptr::write_volatile(
+            bsrr,
+            if idle_high {
+                1u32 << pin
+            } else {
+                1u32 << (pin + 16)
+            },
+        );
+        core::ptr::write_volatile(
+            pupdr,
+            core::ptr::read_volatile(pupdr) & !(0x03 << shift2),
+        );
+        core::ptr::write_volatile(
+            moder,
+            (core::ptr::read_volatile(moder) & !(0x03 << shift2)) | (0x01 << shift2),
+        );
+    }
+}
+
+/// Drive the TX/UP pin for the split two-wire profile (floating RX idle,
+/// open-drain discovery replies, push-pull unicast replies).
+fn set_tx_pin_mode(port: char, pin: u8, af: u8, mode: UpMode) {
+    let base = gpio_port_base(port);
+    let moder = base as *mut u32;
+    let otyper = (base + 0x04) as *mut u32;
+    let ospeedr = (base + 0x08) as *mut u32;
+    let pupdr = (base + 0x0C) as *mut u32;
+    let afr = (base + if pin < 8 { 0x20 } else { 0x24 }) as *mut u32;
+    let shift2 = (pin as u32) * 2;
+    let shift4 = ((pin % 8) as u32) * 4;
+    // SAFETY: registers of a clock-enabled GPIO port; every access touches
+    // only this pin's field. PUPDR is always cleared (floating-only RxIdle).
     unsafe {
         core::ptr::write_volatile(
             pupdr,
@@ -164,17 +244,23 @@ fn set_up_mode(mode: UpMode) {
                 );
                 core::ptr::write_volatile(
                     otyper,
-                    core::ptr::read_volatile(otyper) & !(1u32 << UP_PIN),
+                    core::ptr::read_volatile(otyper) & !(1u32 << pin),
                 );
             }
-            UpMode::TxOpenDrain => {
+            UpMode::TxOpenDrain | UpMode::TxPushPull => {
+                let od = matches!(mode, UpMode::TxOpenDrain);
                 core::ptr::write_volatile(
-                    afr0,
-                    (core::ptr::read_volatile(afr0) & !(0x0F << (UP_PIN * 4))) | (7 << (UP_PIN * 4)),
+                    afr,
+                    (core::ptr::read_volatile(afr) & !(0x0F << shift4)) | ((af as u32) << shift4),
                 );
+                let otyper_val = core::ptr::read_volatile(otyper);
                 core::ptr::write_volatile(
                     otyper,
-                    core::ptr::read_volatile(otyper) | (1u32 << UP_PIN),
+                    if od {
+                        otyper_val | (1u32 << pin)
+                    } else {
+                        otyper_val & !(1u32 << pin)
+                    },
                 );
                 core::ptr::write_volatile(
                     ospeedr,
@@ -185,24 +271,37 @@ fn set_up_mode(mode: UpMode) {
                     (core::ptr::read_volatile(moder) & !(0x03 << shift2)) | (0x02 << shift2),
                 );
             }
-            UpMode::TxPushPull => {
-                core::ptr::write_volatile(
-                    afr0,
-                    (core::ptr::read_volatile(afr0) & !(0x0F << (UP_PIN * 4))) | (7 << (UP_PIN * 4)),
-                );
-                core::ptr::write_volatile(
-                    otyper,
-                    core::ptr::read_volatile(otyper) & !(1u32 << UP_PIN),
-                );
-                core::ptr::write_volatile(
-                    ospeedr,
-                    (core::ptr::read_volatile(ospeedr) & !(0x03 << shift2)) | (0x01 << shift2),
-                );
-                core::ptr::write_volatile(
-                    moder,
-                    (core::ptr::read_volatile(moder) & !(0x03 << shift2)) | (0x02 << shift2),
-                );
-            }
+        }
+    }
+}
+
+/// Pin/direction configuration for [`Stm32UartMultibusTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UartMultibusPins {
+    pub tx_port: char,
+    pub tx_pin: u8,
+    pub rx_port: char,
+    pub rx_pin: u8,
+    pub af: u8,
+    /// Optional RS-485 `DE` (`/RE`-tied) pin: `(port, pin, active_low)`.
+    pub de: Option<(char, u8, bool)>,
+}
+
+impl Default for UartMultibusPins {
+    fn default() -> Self {
+        // H5 multibus profile: PB6 = UP/TX, PB7 = DOWN/RX. G4 RS-485 default:
+        // PA9 = TX, PA10 = RX.
+        #[cfg(feature = "_stm32h5")]
+        let (tx_port, tx_pin, rx_port, rx_pin) = ('B', 6, 'B', 7);
+        #[cfg(feature = "_stm32g4")]
+        let (tx_port, tx_pin, rx_port, rx_pin) = ('A', 9, 'A', 10);
+        Self {
+            tx_port,
+            tx_pin,
+            rx_port,
+            rx_pin,
+            af: 7,
+            de: None,
         }
     }
 }
@@ -224,42 +323,52 @@ pub struct Stm32UartMultibusTarget<C, const CAP: usize, const MAX_ENTRIES: usize
     revert_ms: Option<u32>,
     last_persist_request: Option<u8>,
     write_hook: Option<WriteFrameHook>,
+    pins: UartMultibusPins,
     #[cfg(feature = "bareboot")]
     bootloader_target: Option<BootTarget>,
 }
 
 impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, CAP, MAX_ENTRIES> {
-    /// Initialize USART1 (PB7=DOWN/RX, PB6=UP/TX AF7) at `baud` (the
-    /// session baud: mailbox-adopted 1 Mbps typical, or 115200 fallback).
+    /// Initialize USART1 at `baud` with the family-default pins (H5 split
+    /// PB6/PB7; G4 PA9/PA10) and no DE pin.
     pub fn new(
         server: RegServer<C, CAP, MAX_ENTRIES>,
         addr: u8,
         baud: u32,
         node_uid: u64,
     ) -> Self {
+        Self::new_with_pins(server, addr, baud, node_uid, UartMultibusPins::default())
+    }
+
+    /// Initialize USART1 at `baud` with explicit pins, including the optional
+    /// RS-485 `DE` direction-enable (asserted before TX, released after `TC`).
+    pub fn new_with_pins(
+        server: RegServer<C, CAP, MAX_ENTRIES>,
+        addr: u8,
+        baud: u32,
+        node_uid: u64,
+        pins: UartMultibusPins,
+    ) -> Self {
         let pclk2_hz = embassy_stm32::rcc::frequency::<embassy_stm32::peripherals::USART1>().0;
         let brr = (pclk2_hz / baud.max(1200)).max(16);
 
-        pac::RCC.ahb2enr().modify(|w| w.set_gpioben(true));
+        enable_gpio_clock(pins.tx_port);
+        enable_gpio_clock(pins.rx_port);
+        if let Some((port, _, _)) = pins.de {
+            enable_gpio_clock(port);
+        }
         pac::RCC.apb2enr().modify(|w| w.set_usart1en(true));
         cortex_m::asm::dsb();
 
-        // DOWN (PB7): RX alternate function. UP (PB6): starts floating.
-        let gpiob = pac::GPIOB;
-        gpiob.afr(0).modify(|w| {
-            w.set_afr(7, 7);
-            w.set_afr(6, 7);
-        });
-        gpiob.moder().modify(|w| {
-            w.set_moder(7, pac::gpio::vals::Moder::Alternate);
-            w.set_moder(6, pac::gpio::vals::Moder::Input);
-        });
-        gpiob.pupdr().modify(|w| {
-            w.set_pupdr(7, pac::gpio::vals::Pupdr::Floating);
-            w.set_pupdr(6, pac::gpio::vals::Pupdr::Floating);
-        });
-        set_up_mode(UpMode::RxIdle);
-        let _ = DOWN_PIN;
+        configure_af_pin(pins.rx_port, pins.rx_pin, pins.af);
+        if let Some((port, pin, active_low)) = pins.de {
+            // RS-485: TX stays AF push-pull; DE owns bus direction.
+            configure_af_pin(pins.tx_port, pins.tx_pin, pins.af);
+            configure_output_pin(port, pin, active_low);
+        } else {
+            // Split two-wire: UP/TX starts floating in the receive state.
+            set_tx_pin_mode(pins.tx_port, pins.tx_pin, pins.af, UpMode::RxIdle);
+        }
 
         let usart = pac::USART1;
         usart.cr1().write(|w| w.0 = 0);
@@ -271,6 +380,7 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
             w.set_ue(true);
             w.set_re(true);
             w.set_te(true);
+            #[cfg(feature = "_stm32h5")]
             w.set_fifoen(true);
         });
 
@@ -286,6 +396,7 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
             revert_ms: None,
             last_persist_request: None,
             write_hook: None,
+            pins,
             #[cfg(feature = "bareboot")]
             bootloader_target: None,
         }
@@ -300,8 +411,27 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
         mailbox: Option<&bare_commons::SoftResetMailbox>,
         node_uid: u64,
     ) -> Self {
+        Self::new_with_mailbox_pins(
+            server,
+            fallback_addr,
+            fallback_baud,
+            mailbox,
+            node_uid,
+            UartMultibusPins::default(),
+        )
+    }
+
+    /// [`Self::new_with_mailbox`] with explicit pin/DE configuration.
+    pub fn new_with_mailbox_pins(
+        server: RegServer<C, CAP, MAX_ENTRIES>,
+        fallback_addr: u8,
+        fallback_baud: u32,
+        mailbox: Option<&bare_commons::SoftResetMailbox>,
+        node_uid: u64,
+        pins: UartMultibusPins,
+    ) -> Self {
         let (addr, baud) = adopt_mailbox(mailbox, fallback_addr, fallback_baud);
-        Self::new(server, addr, baud, node_uid)
+        Self::new_with_pins(server, addr, baud, node_uid, pins)
     }
 
     pub fn server(&self) -> &RegServer<C, CAP, MAX_ENTRIES> {
@@ -387,17 +517,41 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
         }
     }
 
+    fn de_write(&mut self, enable: bool) {
+        if let Some((port, pin, active_low)) = self.pins.de {
+            let bsrr = (gpio_port_base(port) + 0x18) as *mut u32;
+            let drive_high = enable ^ active_low;
+            let val = if drive_high {
+                1u32 << pin
+            } else {
+                1u32 << (pin + 16)
+            };
+            // SAFETY: BSRR of a clock-enabled GPIO port; atomic single-pin drive.
+            unsafe { core::ptr::write_volatile(bsrr, val) }
+        }
+    }
+
+    fn set_tx_mode(&mut self, mode: UpMode) {
+        // On an RS-485 port the TX pin stays in AF push-pull and DE owns the
+        // bus direction; only the split two-wire profile switches pin modes.
+        if self.pins.de.is_none() {
+            set_tx_pin_mode(self.pins.tx_port, self.pins.tx_pin, self.pins.af, mode);
+        }
+    }
+
     fn send_envelope(&mut self, addr: u8, ctrl_byte: u8, payload: &[u8], mode: UpMode) {
         let mut frame = [0u8; bare_commons::multibus_wire::MAX_ENVELOPE_FRAME_BYTES];
         let Ok(n) = bare_commons::multibus_wire::encode_envelope(addr, ctrl_byte, payload, &mut frame) else {
             return;
         };
-        set_up_mode(mode);
+        self.de_write(true);
+        self.set_tx_mode(mode);
         for &b in &frame[..n] {
             self.hw_write_byte_blocking(b);
         }
         self.hw_wait_tx_complete();
-        set_up_mode(UpMode::RxIdle);
+        self.set_tx_mode(UpMode::RxIdle);
+        self.de_write(false);
     }
 
     fn handle_control(&mut self, frame_addr: u8, payload: &[u8]) -> bool {
@@ -502,7 +656,8 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
                 {
                     return false;
                 }
-                set_up_mode(UpMode::RxIdle);
+                self.set_tx_mode(UpMode::RxIdle);
+                self.de_write(false);
                 self.parser.reset();
                 true
             }
@@ -651,7 +806,8 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
 
     /// Release UP to floating input (e.g. before handing the bus back).
     pub fn silence(&mut self) {
-        set_up_mode(UpMode::RxIdle);
+        self.set_tx_mode(UpMode::RxIdle);
+        self.de_write(false);
         self.parser.reset();
     }
 }

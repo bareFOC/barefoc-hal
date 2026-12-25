@@ -93,6 +93,15 @@ impl<P: AdcPin, const TS_CAL1: u16, const TS_CAL2: u16> TemperatureSensor
     }
 }
 
+/// Convert an averaged 12-bit STM32 internal temperature ADC reading using the
+/// nominal datasheet voltage slope (`V25 = 0.70 V`, `Avg_Slope = 2.5 mV/°C`,
+/// `Vref = 3.3 V`) when factory `TS_CAL1`/`TS_CAL2` words are not supplied.
+#[inline]
+pub fn nominal_stm32_temp_c(avg_raw: f32) -> f32 {
+    let v_sense = (avg_raw * 3.3) / 4095.0;
+    ((v_sense - 0.70) / 0.0025) + 25.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +127,12 @@ mod tests {
 
         type Corrupt = Stm32InternalTemp<Stm32AdcPinFixed, 2000, 2000>;
         assert!(Corrupt::temperature_from_raw(2000).is_nan());
+    }
+
+    #[test]
+    fn test_nominal_stm32_temp_c() {
+        let raw_25c = (0.70 / 3.3) * 4095.0;
+        let t = nominal_stm32_temp_c(raw_25c);
+        assert!((t - 25.0).abs() < 0.05, "expected ~25 C, got {t}");
     }
 }

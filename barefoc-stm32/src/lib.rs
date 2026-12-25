@@ -55,7 +55,11 @@ pub mod bus_target_i3c;
 pub mod bus_target_spi;
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "bareboot"))]
 pub mod bus_target_uart;
-#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "uart-multibus"))]
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32h5", feature = "_stm32g4"),
+    feature = "uart-multibus"
+))]
 pub mod bus_target_uart_multibus;
 #[cfg(all(
     feature = "embassy-stm32",

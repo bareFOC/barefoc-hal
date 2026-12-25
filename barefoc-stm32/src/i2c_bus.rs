@@ -95,6 +95,43 @@ impl Stm32I2cBusControl {
         self.pclk_hz
     }
 
+    /// Release a target holding SDA low (e.g. a TMAG5273 interrupted mid-read
+    /// by a soft reset) by clocking 9 open-drain SCL pulses followed by a STOP
+    /// condition before initializing the I2C peripheral.
+    pub fn clear_stuck_sda(
+        scl_port: embassy_stm32::pac::gpio::Gpio,
+        scl_pin: usize,
+        sda_port: embassy_stm32::pac::gpio::Gpio,
+        sda_pin: usize,
+    ) {
+        use embassy_stm32::pac::gpio::vals::{Moder, Ot, Pupdr};
+        scl_port.otyper().modify(|w| w.set_ot(scl_pin, Ot::OpenDrain));
+        sda_port.otyper().modify(|w| w.set_ot(sda_pin, Ot::OpenDrain));
+        scl_port.pupdr().modify(|w| w.set_pupdr(scl_pin, Pupdr::PullUp));
+        sda_port.pupdr().modify(|w| w.set_pupdr(sda_pin, Pupdr::PullUp));
+        scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
+        sda_port.bsrr().write(|w| w.set_bs(sda_pin, true));
+        scl_port.moder().modify(|w| w.set_moder(scl_pin, Moder::Output));
+        sda_port.moder().modify(|w| w.set_moder(sda_pin, Moder::Output));
+        let wait = || {
+            for _ in 0..400u32 {
+                core::hint::spin_loop();
+            }
+        };
+        for _ in 0..9u8 {
+            scl_port.bsrr().write(|w| w.set_br(scl_pin, true));
+            wait();
+            scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
+            wait();
+        }
+        sda_port.bsrr().write(|w| w.set_br(sda_pin, true));
+        wait();
+        scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
+        wait();
+        sda_port.bsrr().write(|w| w.set_bs(sda_pin, true));
+        wait();
+    }
+
     /// Probe candidate frequencies in descending order and select the fastest
     /// frequency for which `probe_fn()` returns `true`.
     ///

@@ -18,6 +18,8 @@ pub use crate::foc_config::FocConfig;
 #[cfg(feature = "bareboot")]
 pub mod bootloader;
 pub mod flash_storage;
+#[cfg(feature = "embassy-stm32")]
+pub mod platform;
 
 #[cfg(feature = "bareboot")]
 pub use bootloader::Stm32H5Bootloader;
