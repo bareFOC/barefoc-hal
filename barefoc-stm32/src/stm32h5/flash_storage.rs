@@ -7,8 +7,11 @@
 //! Because Sectors 14 & 15 reside in Bank 2, erase and write operations can proceed
 //! while firmware executes from Bank 1 without CPU stalling.
 
-use barefoc_core::control_table::{error_flags, ControlTable, EEPROM_AREA_SIZE};
+use barefoc_core::control_table::{
+    error_flags, ControlTable, EEPROM_AREA_SIZE, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT,
+};
 use barefoc_core::kinematics::KinematicsConfig;
+use barefoc_core::sensors::lut::SensorLut1D;
 use barefoc_core::traits::storage::{BlobStorage, ConfigStorage};
 
 /// Magic identifier for valid flash configuration headers ("FISH" in ASCII / hex).
@@ -52,8 +55,43 @@ pub const KINEMATICS_AREA_SIZE: usize = 288;
 /// Combined payload size (ControlTable EEPROM + `KinematicsFlashConfig`).
 pub const PAYLOAD_V2_SIZE: usize = EEPROM_AREA_SIZE + KINEMATICS_AREA_SIZE;
 
-/// Total stored record size (32-byte header + 288-byte payload = 320 bytes).
+/// Total stored record size (32-byte header + 512-byte payload = 544 bytes).
 pub const RECORD_SIZE: usize = HEADER_SIZE + PAYLOAD_V2_SIZE;
+
+/// Maximum knot count per persisted [`SensorLut1D`].
+pub const SENSOR_LUT_KNOTS: usize = 16;
+
+/// Number of per-motor [`SensorLut1D`] slots persisted in each sector.
+pub const SENSOR_LUT_COUNT: usize = 4;
+
+/// Maximum serialized byte size of one `SensorLut1D<16>` (`8 + 16 * 8 = 136` bytes).
+pub const SENSOR_LUT_SLOT_SIZE: usize =
+    SensorLut1D::<SENSOR_LUT_KNOTS>::serialized_size(SENSOR_LUT_KNOTS);
+
+/// Offset within Sector 14/15 reserved for the `SLUT`-magic sensor LUT block.
+///
+/// Positioned after `RECORD_SIZE` (544 B) and well before `BLOB_AREA_OFFSET` (4096 B),
+/// aligned to STM32H5 16-byte flash quad-word boundaries.
+pub const LUT_BLOCK_OFFSET: u32 = 0x0400;
+
+/// Header size for the persisted sensor LUT block (`magic + ver + count + len + crc32 + rsv`).
+pub const LUT_BLOCK_HEADER_SIZE: usize = 16;
+
+/// Payload size for all 4 serialized `SensorLut1D<16>` slots (`4 * 136 = 544` bytes).
+pub const LUT_BLOCK_PAYLOAD_SIZE: usize = SENSOR_LUT_COUNT * SENSOR_LUT_SLOT_SIZE;
+
+/// Total size of the persisted sensor LUT block (`16 + 544 = 560` bytes, 16-byte aligned).
+pub const LUT_BLOCK_SIZE: usize = LUT_BLOCK_HEADER_SIZE + LUT_BLOCK_PAYLOAD_SIZE;
+
+/// Magic header for the multi-motor persisted sensor LUT block.
+pub const LUT_BLOCK_MAGIC: [u8; 4] = *b"SLUT";
+
+/// Format version for the multi-motor persisted sensor LUT block.
+pub const LUT_BLOCK_VERSION: u8 = 1;
+
+const _: () = assert!(RECORD_SIZE <= LUT_BLOCK_OFFSET as usize);
+const _: () = assert!(LUT_BLOCK_OFFSET as usize + LUT_BLOCK_SIZE <= BLOB_AREA_OFFSET as usize);
+const _: () = assert!(LUT_BLOCK_SIZE % 16 == 0);
 
 /// Flash-persisted runtime kinematics configuration (`coupling_mask`, `sensor_map`,
 /// `DynamicTransmission` and outer PIDs).
@@ -190,7 +228,11 @@ impl KinematicsFlashConfig {
         }
         Some(Self {
             config: KinematicsConfig {
-                coupling_mask: buf[0],
+                coupling_mask: if buf[0] & !0x3F != 0 {
+                    0
+                } else {
+                    barefoc_core::control_table::clamp_coupling_mask(buf[0])
+                },
                 sensor_map: [buf[1], buf[2], buf[3], buf[4]],
                 // buf[5] is reserved; every later offset is unchanged from v2.
                 transmission_type: buf[6],
@@ -432,6 +474,23 @@ impl<B: FlashBackend> H5FlashStorage<B> {
             {
                 *kin = decoded;
             }
+            let kin_slice = &payload[EEPROM_AREA_SIZE..PAYLOAD_V2_SIZE];
+            let min_p = f32::from_le_bytes([
+                kin_slice[280],
+                kin_slice[281],
+                kin_slice[282],
+                kin_slice[283],
+            ]);
+            let max_p = f32::from_le_bytes([
+                kin_slice[284],
+                kin_slice[285],
+                kin_slice[286],
+                kin_slice[287],
+            ]);
+            if min_p.is_finite() && max_p.is_finite() && min_p < max_p {
+                table.write_f32(REG_MIN_POSITION_LIMIT, min_p);
+                table.write_f32(REG_MAX_POSITION_LIMIT, max_p);
+            }
             table.clear_error_flag(error_flags::FLASH_CORRUPT);
         } else {
             table.load_factory_defaults();
@@ -457,7 +516,10 @@ impl<B: FlashBackend> H5FlashStorage<B> {
         let target_offset = Self::slot_offset(target_slot);
         let mut payload = [0u8; PAYLOAD_V2_SIZE];
         payload[..EEPROM_AREA_SIZE].copy_from_slice(table.eeprom_bytes());
-        payload[EEPROM_AREA_SIZE..PAYLOAD_V2_SIZE].copy_from_slice(&kin.to_bytes());
+        let mut kin_bytes = kin.to_bytes();
+        kin_bytes[280..284].copy_from_slice(&table.min_position_limit().to_le_bytes());
+        kin_bytes[284..288].copy_from_slice(&table.max_position_limit().to_le_bytes());
+        payload[EEPROM_AREA_SIZE..PAYLOAD_V2_SIZE].copy_from_slice(&kin_bytes);
         let crc = crc32_ieee(&payload);
 
         let header = SectorHeader {
@@ -486,6 +548,154 @@ impl<B: FlashBackend> H5FlashStorage<B> {
             .map_err(|_| FlashStorageError::ReadError)?;
 
         if readback != record {
+            return Err(FlashStorageError::VerifyError);
+        }
+
+        self.active_slot = Some(target_slot);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Encode all 4 per-motor [`SensorLut1D<16>`] entries into a 16-byte-aligned `SLUT` block.
+    pub fn encode_sensor_luts(
+        luts: &[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT],
+    ) -> [u8; LUT_BLOCK_SIZE] {
+        let mut block = [0u8; LUT_BLOCK_SIZE];
+        for (i, lut) in luts.iter().enumerate() {
+            let start = LUT_BLOCK_HEADER_SIZE + i * SENSOR_LUT_SLOT_SIZE;
+            let _ = lut.serialize(&mut block[start..start + SENSOR_LUT_SLOT_SIZE]);
+        }
+        let crc = crc32_ieee(&block[LUT_BLOCK_HEADER_SIZE..LUT_BLOCK_SIZE]);
+        block[0..4].copy_from_slice(&LUT_BLOCK_MAGIC);
+        block[4] = LUT_BLOCK_VERSION;
+        block[5] = SENSOR_LUT_COUNT as u8;
+        block[6..8].copy_from_slice(&(LUT_BLOCK_PAYLOAD_SIZE as u16).to_le_bytes());
+        block[8..12].copy_from_slice(&crc.to_le_bytes());
+        block
+    }
+
+    /// Decode a 4-motor `SLUT` block. Returns `None` on bad magic, version, length, or CRC32.
+    pub fn decode_sensor_luts(
+        block: &[u8],
+    ) -> Option<[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT]> {
+        if block.len() < LUT_BLOCK_SIZE {
+            return None;
+        }
+        if block[0..4] != LUT_BLOCK_MAGIC
+            || block[4] != LUT_BLOCK_VERSION
+            || block[5] != (SENSOR_LUT_COUNT as u8)
+        {
+            return None;
+        }
+        let payload_len = u16::from_le_bytes([block[6], block[7]]) as usize;
+        if payload_len != LUT_BLOCK_PAYLOAD_SIZE {
+            return None;
+        }
+        let stored_crc = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+        let payload = &block[LUT_BLOCK_HEADER_SIZE..LUT_BLOCK_SIZE];
+        if crc32_ieee(payload) != stored_crc {
+            return None;
+        }
+        let mut out = [SensorLut1D::<SENSOR_LUT_KNOTS>::disabled(); SENSOR_LUT_COUNT];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let start = i * SENSOR_LUT_SLOT_SIZE;
+            *dst = SensorLut1D::<SENSOR_LUT_KNOTS>::deserialize(
+                &payload[start..start + SENSOR_LUT_SLOT_SIZE],
+            )
+            .unwrap_or_else(SensorLut1D::disabled);
+        }
+        Some(out)
+    }
+
+    /// Load `ControlTable`, `KinematicsFlashConfig`, and per-motor `SensorLut1D<16>` array.
+    ///
+    /// Legacy records whose `LUT_BLOCK_OFFSET` region is still erased (`0xFF`) or lacks a
+    /// valid `SLUT` header/CRC default cleanly to `[SensorLut1D::disabled(); 4]` without
+    /// setting `FLASH_CORRUPT`.
+    pub fn load_config_v2_with_luts(
+        &mut self,
+        table: &mut ControlTable,
+        kin: &mut KinematicsFlashConfig,
+        luts: &mut [SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT],
+    ) -> Result<(), FlashStorageError> {
+        *luts = [SensorLut1D::<SENSOR_LUT_KNOTS>::disabled(); SENSOR_LUT_COUNT];
+        self.load_config_v2(table, kin)?;
+        if let Some(slot) = self.active_slot {
+            let offset = Self::slot_offset(slot) + LUT_BLOCK_OFFSET;
+            let mut block = [0u8; LUT_BLOCK_SIZE];
+            if self.backend.read(offset, &mut block).is_ok() {
+                if let Some(decoded) = Self::decode_sensor_luts(&block) {
+                    *luts = decoded;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Save `ControlTable`, `KinematicsFlashConfig`, and per-motor `SensorLut1D<16>` array
+    /// atomically into the inactive ping-pong sector.
+    pub fn save_config_v2_with_luts(
+        &mut self,
+        table: &ControlTable,
+        kin: &KinematicsFlashConfig,
+        luts: &[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT],
+    ) -> Result<(), FlashStorageError> {
+        let target_slot = match self.active_slot {
+            Some(0) => 1,
+            _ => 0,
+        };
+
+        let target_offset = Self::slot_offset(target_slot);
+        let mut payload = [0u8; PAYLOAD_V2_SIZE];
+        payload[..EEPROM_AREA_SIZE].copy_from_slice(table.eeprom_bytes());
+        let mut kin_bytes = kin.to_bytes();
+        kin_bytes[280..284].copy_from_slice(&table.min_position_limit().to_le_bytes());
+        kin_bytes[284..288].copy_from_slice(&table.max_position_limit().to_le_bytes());
+        payload[EEPROM_AREA_SIZE..PAYLOAD_V2_SIZE].copy_from_slice(&kin_bytes);
+        let crc = crc32_ieee(&payload);
+
+        let header = SectorHeader {
+            magic: FLASH_MAGIC,
+            version: FLASH_SCHEMA_VERSION,
+            payload_len: PAYLOAD_V2_SIZE as u16,
+            seq: self.next_seq,
+            crc32: crc,
+        };
+
+        let mut record = [0u8; RECORD_SIZE];
+        record[0..HEADER_SIZE].copy_from_slice(&header.to_bytes());
+        record[HEADER_SIZE..RECORD_SIZE].copy_from_slice(&payload);
+
+        let lut_block = Self::encode_sensor_luts(luts);
+        let lut_offset = target_offset + LUT_BLOCK_OFFSET;
+
+        self.backend
+            .erase(target_offset, target_offset + SECTOR_SIZE)
+            .map_err(|_| FlashStorageError::EraseError)?;
+
+        self.backend
+            .write(target_offset, &record)
+            .map_err(|_| FlashStorageError::WriteError)?;
+
+        self.backend
+            .write(lut_offset, &lut_block)
+            .map_err(|_| FlashStorageError::WriteError)?;
+
+        let mut readback = [0u8; RECORD_SIZE];
+        self.backend
+            .read(target_offset, &mut readback)
+            .map_err(|_| FlashStorageError::ReadError)?;
+
+        if readback != record {
+            return Err(FlashStorageError::VerifyError);
+        }
+
+        let mut lut_readback = [0u8; LUT_BLOCK_SIZE];
+        self.backend
+            .read(lut_offset, &mut lut_readback)
+            .map_err(|_| FlashStorageError::ReadError)?;
+
+        if lut_readback != lut_block {
             return Err(FlashStorageError::VerifyError);
         }
 
@@ -817,5 +1027,75 @@ mod tests {
         let decoded = KinematicsFlashConfig::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.config, config);
         assert_eq!(decoded.to_bytes(), bytes);
+    }
+
+    #[test]
+    fn test_sensor_luts_round_trip_and_legacy_erased() {
+        let mock = MockFlashBackend::<0x20000>::new();
+        let mut storage = H5FlashStorage::new(mock);
+        let mut table = ControlTable::new();
+        let kin = KinematicsFlashConfig::default();
+
+        // 1. Legacy record saved without SLUT block (erased 0xFF at LUT_BLOCK_OFFSET).
+        table.set_node_id(0x31);
+        storage.save_config_v2(&table, &kin).unwrap();
+
+        let mut legacy_storage = H5FlashStorage::new(storage.backend);
+        let mut boot_table = ControlTable::new();
+        let mut boot_kin = KinematicsFlashConfig::default();
+        let mut boot_luts = [SensorLut1D::<SENSOR_LUT_KNOTS>::disabled(); SENSOR_LUT_COUNT];
+        legacy_storage
+            .load_config_v2_with_luts(&mut boot_table, &mut boot_kin, &mut boot_luts)
+            .unwrap();
+        assert_eq!(boot_table.node_id(), 0x31);
+        assert_eq!(
+            boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT,
+            0
+        );
+        for lut in &boot_luts {
+            assert!(!lut.is_enabled());
+            assert_eq!(lut.len, 0);
+        }
+
+        // 2. Save with populated LUTs -> ping-pongs to Slot 1 and reads back identically.
+        let mut luts = [SensorLut1D::<SENSOR_LUT_KNOTS>::disabled(); SENSOR_LUT_COUNT];
+        luts[0] = SensorLut1D::from_knots(&[-1.0, 0.0, 1.0], &[-0.9, 0.05, 1.1], false).unwrap();
+        luts[2] = SensorLut1D::from_knots(&[0.0, 1.5, 3.0], &[0.0, 1.6, 2.9], true).unwrap();
+        legacy_storage
+            .save_config_v2_with_luts(&boot_table, &boot_kin, &luts)
+            .unwrap();
+        assert_eq!(legacy_storage.active_slot(), Some(1));
+
+        let mut reboot_storage = H5FlashStorage::new(legacy_storage.backend);
+        let mut r_table = ControlTable::new();
+        let mut r_kin = KinematicsFlashConfig::default();
+        let mut r_luts = [SensorLut1D::<SENSOR_LUT_KNOTS>::disabled(); SENSOR_LUT_COUNT];
+        reboot_storage
+            .load_config_v2_with_luts(&mut r_table, &mut r_kin, &mut r_luts)
+            .unwrap();
+        assert_eq!(r_table.node_id(), 0x31);
+        assert_eq!(r_luts[0], luts[0]);
+        assert!(!r_luts[1].is_enabled());
+        assert_eq!(r_luts[2], luts[2]);
+        assert!(!r_luts[3].is_enabled());
+
+        // 3. Corrupt SLUT block CRC -> falls back to disabled LUTs, table stays valid.
+        let slut_off = (SECTOR_15_OFFSET + LUT_BLOCK_OFFSET) as usize;
+        reboot_storage.backend.memory[slut_off + 20] ^= 0xFF;
+        let mut corrupt_storage = H5FlashStorage::new(reboot_storage.backend);
+        let mut c_table = ControlTable::new();
+        let mut c_kin = KinematicsFlashConfig::default();
+        let mut c_luts = [SensorLut1D::<SENSOR_LUT_KNOTS>::disabled(); SENSOR_LUT_COUNT];
+        corrupt_storage
+            .load_config_v2_with_luts(&mut c_table, &mut c_kin, &mut c_luts)
+            .unwrap();
+        assert_eq!(c_table.node_id(), 0x31);
+        assert_eq!(
+            c_table.hardware_error_status() & error_flags::FLASH_CORRUPT,
+            0
+        );
+        for lut in &c_luts {
+            assert!(!lut.is_enabled());
+        }
     }
 }
