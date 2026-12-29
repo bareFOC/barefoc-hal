@@ -21,6 +21,8 @@ pub mod bootloader;
 pub mod bus_target_glue;
 pub mod flash_storage;
 #[cfg(feature = "_stm32h5")]
+pub mod motor_channel_helpers;
+#[cfg(feature = "_stm32h5")]
 pub mod platform;
 
 #[cfg(feature = "bareboot")]
