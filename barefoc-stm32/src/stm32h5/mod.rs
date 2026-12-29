@@ -17,6 +17,8 @@ pub use crate::foc_config::FocConfig;
 
 #[cfg(feature = "bareboot")]
 pub mod bootloader;
+#[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "multibus"))]
+pub mod bus_target_glue;
 pub mod flash_storage;
 #[cfg(feature = "_stm32h5")]
 pub mod platform;
