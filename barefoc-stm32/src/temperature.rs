@@ -102,6 +102,28 @@ pub fn nominal_stm32_temp_c(avg_raw: f32) -> f32 {
     ((v_sense - 0.70) / 0.0025) + 25.0
 }
 
+/// Average `samples` blocking 12/16-bit ADC readings produced by `read_one`.
+///
+/// Returns `0` when `samples == 0`.
+#[inline]
+pub fn average_adc_samples(samples: u32, mut read_one: impl FnMut() -> u16) -> u16 {
+    if samples == 0 {
+        return 0;
+    }
+    let mut sum: u32 = 0;
+    for _ in 0..samples {
+        sum += read_one() as u32;
+    }
+    (sum / samples) as u16
+}
+
+/// Average `samples` internal temperature-sensor ADC readings and convert to
+/// degrees Celsius using [`nominal_stm32_temp_c`].
+#[inline]
+pub fn read_nominal_stm32_temp_c_averaged(samples: u32, read_one: impl FnMut() -> u16) -> f32 {
+    nominal_stm32_temp_c(average_adc_samples(samples, read_one) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +156,22 @@ mod tests {
         let raw_25c = (0.70 / 3.3) * 4095.0;
         let t = nominal_stm32_temp_c(raw_25c);
         assert!((t - 25.0).abs() < 0.05, "expected ~25 C, got {t}");
+    }
+
+    #[test]
+    fn test_average_adc_samples_and_temp_helper() {
+        let vals = [100u16, 200, 300, 400];
+        let mut idx = 0usize;
+        let avg = average_adc_samples(vals.len() as u32, || {
+            let v = vals[idx];
+            idx += 1;
+            v
+        });
+        assert_eq!(avg, 250);
+        assert_eq!(average_adc_samples(0, || 123), 0);
+
+        let raw_25c = ((0.70 / 3.3) * 4095.0) as u16;
+        let t = read_nominal_stm32_temp_c_averaged(4, || raw_25c);
+        assert!((t - 25.0).abs() < 0.5, "expected ~25 C, got {t}");
     }
 }
