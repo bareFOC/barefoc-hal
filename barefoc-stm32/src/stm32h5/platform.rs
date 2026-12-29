@@ -113,3 +113,70 @@ pub fn configure_pa4_pa5_pa6_analog() {
         w.set_moder(6, pac::gpio::vals::Moder::Analog);
     });
 }
+
+/// Demote every IRQ whose priority is still at reset default (`0x00`) or `0x10`
+/// to `min_prio_byte` (e.g., `0x20` = P2) so latency-critical host bus ISRs
+/// (`I2C2_EV`/`I2C2_ER` at P0, `TIM7` at P1) always preempt peripheral tasks.
+///
+/// # Safety
+/// Must be called during cold boot before enabling the high-priority host bus
+/// interrupts (or while interrupts are masked).
+#[cfg(feature = "embassy-stm32")]
+pub unsafe fn demote_default_irq_priorities(min_prio_byte: u8) {
+    // SAFETY: NVIC IPR (`0xE000_E400`) is the standard ARMv8-M byte-accessible
+    // interrupt priority register bank; STM32H5 implements 128 IRQ lines.
+    let nvic_ipr_base: *mut u8 = 0xE000_E400 as *mut u8;
+    for irq in 0..128usize {
+        let cur = core::ptr::read_volatile(nvic_ipr_base.add(irq));
+        if cur == 0 || cur == 0x10 {
+            core::ptr::write_volatile(nvic_ipr_base.add(irq), min_prio_byte);
+        }
+    }
+}
+
+/// Execute `f` with `BASEPRI` raised to at least `floor`, leaving higher-priority
+/// interrupts (numeric priority `< floor`, e.g., P0 `I2C2_EV`/`I2C2_ER`) unmasked.
+#[inline]
+pub fn with_basepri_floor<R>(floor: u8, f: impl FnOnce() -> R) -> R {
+    let prev = cortex_m::register::basepri::read();
+    if prev == 0 || prev > floor {
+        // SAFETY: Raising BASEPRI masks only interrupts with priority >= `floor`
+        // and is restored verbatim before returning.
+        unsafe { cortex_m::register::basepri::write(floor) };
+    }
+    let out = f();
+    // SAFETY: Restores the caller's prior BASEPRI value.
+    unsafe { cortex_m::register::basepri::write(prev) };
+    out
+}
+
+/// Check `I2C2` (`PB3`/`PB4`) for a stuck-low line or wedged `BUSY` flag with no
+/// forward progress (`ADDR`/`RXNE`/`STOPF`/`NACKF` = `0x2E`). If stuck for at
+/// least `threshold_ms` consecutive 1 ms polls, resets `stuck_ms` and triggers a
+/// full `RCC` reset via [`reset_i2c2(true)`], returning `(true, false)`.
+///
+/// Returns `(recovered, healthy)` so the caller knows whether to re-arm the
+/// software byte pump and update its bus-health flag.
+#[cfg(feature = "embassy-stm32")]
+pub fn check_and_recover_i2c2_stuck_bus(
+    stuck_ms: &mut u32,
+    threshold_ms: u32,
+    on_reset: impl FnOnce(),
+) -> (bool, bool) {
+    let (gpio_b, isr) = read_i2c2_bus_diag();
+    let line_low = (gpio_b & ((1 << 3) | (1 << 4))) != ((1 << 3) | (1 << 4));
+    let bus_progress = (isr & 0x2E) != 0;
+    let bus_busy = (isr & (1 << 15)) != 0;
+    if (line_low || bus_busy) && !bus_progress {
+        *stuck_ms = stuck_ms.saturating_add(1);
+        if *stuck_ms >= threshold_ms {
+            on_reset();
+            *stuck_ms = 0;
+            return (true, false);
+        }
+        (false, false)
+    } else {
+        *stuck_ms = 0;
+        (false, true)
+    }
+}
