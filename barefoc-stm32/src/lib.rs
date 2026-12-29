@@ -151,6 +151,7 @@ pub use opamp::Stm32G4OpAmp;
 pub mod uid;
 pub use uid::Stm32Uid;
 
+pub mod runner_macros;
 pub mod stm32f4;
 pub mod stm32g4;
 pub mod stm32h5;

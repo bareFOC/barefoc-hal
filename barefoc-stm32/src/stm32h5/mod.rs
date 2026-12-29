@@ -19,6 +19,10 @@ pub use crate::foc_config::FocConfig;
 pub mod bootloader;
 #[cfg(all(feature = "embassy-stm32", feature = "_stm32h5", feature = "multibus"))]
 pub mod bus_target_glue;
+#[cfg(feature = "_stm32h5")]
+pub mod comms_runner_macro;
+#[cfg(feature = "_stm32h5")]
+pub mod dc_runner_macro;
 pub mod flash_storage;
 #[cfg(feature = "_stm32h5")]
 pub mod motor_channel_helpers;
