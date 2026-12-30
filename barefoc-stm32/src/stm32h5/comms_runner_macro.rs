@@ -25,7 +25,7 @@ use barefoc_stm32::bus_target_i3c::{ServiceOutcome, Stm32I3cTarget};
 use barefoc_stm32::bus_target_i2c::Stm32I2cTarget;
 #[cfg(bus_uart_multibus)]
 use barefoc_stm32::bus_target_uart_multibus::{
-    MultibusServiceOutcome, Stm32UartMultibusTarget, UartMultibusPins,
+    MultibusServiceOutcome, Stm32UartMultibusTarget, UartMultibusPins, WireMode,
 };
 #[cfg(bus_uart_multibus)]
 use barefoc_core::traits::uid::HardwareUid;
@@ -48,30 +48,100 @@ use super::board::{
 };
 use crate::bsp::N_MOTORS;
 
-use barefoc_multibus::{I2cProxyStaging, SensorLutStaging};
+#[cfg(feature = "i2c-proxy")]
+use barefoc_multibus::I2cProxyStaging;
+#[cfg(feature = "sensor-lut")]
+use barefoc_multibus::SensorLutStaging;
 
+#[cfg(any(not(feature = "sensor-lut"), not(feature = "i2c-proxy")))]
+fn noop_ext_hook<const N: usize, B: RegisterBridge>(
+    _ctx: &mut MultiMotorState<N, B>,
+    _offset: u16,
+    _bytes: &[u8],
+) -> HookResult {
+    HookResult::Applied
+}
+
+#[cfg(feature = "sensor-lut")]
 static SHARED_SENSOR_LUTS: embassy_sync::blocking_mutex::Mutex<
     HostBusRawMutex,
     core::cell::RefCell<SensorLutStaging>,
 > = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(SensorLutStaging::new()));
 
+#[cfg(not(feature = "sensor-lut"))]
+static SHARED_RAW_ANGLES: embassy_sync::blocking_mutex::Mutex<
+    HostBusRawMutex,
+    core::cell::RefCell<[f32; 4]>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new([0.0; 4]));
+
 /// Seed the boot-loaded per-motor `SensorLut1D<16>` array into the MultiBus bridge.
+#[cfg(feature = "sensor-lut")]
 pub fn set_boot_sensor_luts(luts: [barefoc_core::sensors::lut::SensorLut1D<16>; 4]) {
     SHARED_SENSOR_LUTS.lock(|s| s.borrow_mut().set_boot_luts(luts));
 }
 
 /// Publish unlinearized raw shaft angles (before `SensorLut1D` & `zero_offset`).
 pub fn publish_raw_angles(angles: &[f32]) {
-    SHARED_SENSOR_LUTS.lock(|s| s.borrow_mut().publish_raw_angles(angles));
+    #[cfg(feature = "sensor-lut")]
+    {
+        SHARED_SENSOR_LUTS.lock(|s| s.borrow_mut().publish_raw_angles(angles));
+    }
+    #[cfg(not(feature = "sensor-lut"))]
+    {
+        SHARED_RAW_ANGLES.lock(|r| {
+            let mut dst = r.borrow_mut();
+            for (d, &a) in dst.iter_mut().zip(angles.iter()) {
+                *d = a;
+            }
+        });
+    }
 }
 
 /// Apply any pending `REG_SENSOR_LUT_CTRL` command to `luts` from the 1 kHz motor task.
+#[cfg(feature = "sensor-lut")]
 pub fn apply_pending_sensor_lut_cmd(
     luts: &mut [barefoc_core::sensors::lut::SensorLut1D<16>; 4],
 ) -> bool {
     SHARED_SENSOR_LUTS.lock(|s| s.borrow_mut().apply_pending_cmd(luts))
 }
 
+/// Atomically drain any pending `REG_SET_ZERO_CMD` (`(motor_idx, mode)`).
+static PENDING_SET_ZERO: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+/// Take and clear the pending `REG_SET_ZERO_CMD` request queued from MultiBus.
+pub fn take_pending_set_zero() -> Option<(usize, barefoc_core::kinematics::SetZeroMode)> {
+    let packed = PENDING_SET_ZERO.swap(0, Ordering::AcqRel);
+    if packed == 0 {
+        return None;
+    }
+    let idx = ((packed >> 8) as usize).checked_sub(1)?;
+    let mode = barefoc_core::kinematics::SetZeroMode::from_u8((packed & 0xFF) as u8)?;
+    if mode == barefoc_core::kinematics::SetZeroMode::None {
+        return None;
+    }
+    Some((idx, mode))
+}
+
+fn set_zero_cmd_hook<const N: usize, B: RegisterBridge>(
+    ctx: &mut MultiMotorState<N, B>,
+    _offset: u16,
+    bytes: &[u8],
+) -> HookResult {
+    if let Some(&raw) = bytes.first() {
+        if let Some(mode) = barefoc_core::kinematics::SetZeroMode::from_u8(raw) {
+            if mode != barefoc_core::kinematics::SetZeroMode::None {
+                let packed = (((ctx.selected() as u16) + 1) << 8) | (raw as u16);
+                PENDING_SET_ZERO.store(packed, Ordering::Release);
+                return HookResult::SelfClear;
+            }
+        } else {
+            return HookResult::SelfClear;
+        }
+    }
+    HookResult::Applied
+}
+
+#[cfg(feature = "sensor-lut")]
 fn sensor_lut_ctrl_hook<const N: usize, B: RegisterBridge>(
     ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -86,6 +156,7 @@ fn sensor_lut_ctrl_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "sensor-lut")]
 fn sensor_lut_index_hook<const N: usize, B: RegisterBridge>(
     ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -97,6 +168,7 @@ fn sensor_lut_index_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "sensor-lut")]
 fn sensor_lut_raw_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -106,6 +178,7 @@ fn sensor_lut_raw_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "sensor-lut")]
 fn sensor_lut_mech_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -204,11 +277,13 @@ fn cmd_scan_sensors_hook<const N: usize, B: RegisterBridge>(
     }
 }
 
+#[cfg(feature = "i2c-proxy")]
 static I2C_PROXY_STAGING: embassy_sync::blocking_mutex::Mutex<
     embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
     core::cell::RefCell<I2cProxyStaging>,
 > = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(I2cProxyStaging::new()));
 
+#[cfg(feature = "i2c-proxy")]
 fn i2c_proxy_addr_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -225,6 +300,7 @@ fn i2c_proxy_addr_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "i2c-proxy")]
 fn i2c_proxy_len_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -236,6 +312,7 @@ fn i2c_proxy_len_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "i2c-proxy")]
 fn i2c_proxy_reg_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -247,6 +324,7 @@ fn i2c_proxy_reg_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "i2c-proxy")]
 fn i2c_proxy_data_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     offset: u16,
@@ -258,6 +336,7 @@ fn i2c_proxy_data_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+#[cfg(feature = "i2c-proxy")]
 fn i2c_proxy_cmd_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
@@ -456,7 +535,17 @@ fn parse_bsp_pin(meta: &crate::bsp::PinMeta) -> (char, u8) {
 #[cfg(bus_uart_multibus)]
 fn uart_multibus_pins() -> UartMultibusPins {
     let mut pins = UartMultibusPins::default();
-    if let Some(meta) = crate::bsp::PIN_COMM_TX_SCL.as_ref() {
+    pins.wire_mode = match crate::bsp::COMM_UART_WIRE_MODE {
+        1 => WireMode::SingleWireHdsel,
+        2 => WireMode::SingleWireTied,
+        3 => WireMode::Rs485,
+        _ => WireMode::SplitTwoWire,
+    };
+    if let Some(meta) = crate::bsp::PIN_COMM_DATA.as_ref() {
+        let (port, pin) = parse_bsp_pin(meta);
+        pins.tx_port = port;
+        pins.tx_pin = pin;
+    } else if let Some(meta) = crate::bsp::PIN_COMM_TX_SCL.as_ref() {
         let (port, pin) = parse_bsp_pin(meta);
         pins.tx_port = port;
         pins.tx_pin = pin;
@@ -650,8 +739,10 @@ fn sync_telemetry_into_target_chunked() {
         }
         fn mag_slots(&self) -> [[f32; 4]; 4] {
             let mut mags = [[0.0f32; 4]; 4];
-            for (idx, m) in self.dc_motors.iter().take(4).enumerate() {
-                mags[idx] = [m.mag_x, m.mag_y, m.mag_z, m.mag_norm];
+            for (m, &slot) in self.dc_motors.iter().zip(self.dc_smap.iter()) {
+                if (slot as usize) < 4 && m.mag_norm.to_bits() != 0 {
+                    mags[slot as usize] = [m.mag_x, m.mag_y, m.mag_z, m.mag_norm];
+                }
             }
             mags
         }
@@ -666,21 +757,32 @@ fn sync_telemetry_into_target_chunked() {
             })
         }
         fn take_lut_metadata(&mut self, sel: usize) -> LutMetadataSnapshot {
-            SHARED_SENSOR_LUTS.lock(|s| {
-                let mut st = s.borrow_mut();
-                let dirty = st.staged_dirty;
-                st.staged_dirty = false;
-                let lut = &st.luts[sel.min(3)];
+            #[cfg(feature = "sensor-lut")]
+            {
+                SHARED_SENSOR_LUTS.lock(|s| {
+                    let mut st = s.borrow_mut();
+                    let dirty = st.staged_dirty;
+                    st.staged_dirty = false;
+                    let lut = &st.luts[sel.min(3)];
+                    LutMetadataSnapshot {
+                        flags: lut.flags_byte(),
+                        len: lut.len,
+                        staged_index: st.staged_index,
+                        staged_raw: st.staged_raw,
+                        staged_mech: st.staged_mech,
+                        staged_dirty: dirty,
+                        raw_angle: st.raw_angles[sel.min(3)],
+                    }
+                })
+            }
+            #[cfg(not(feature = "sensor-lut"))]
+            {
+                let raw_angle = SHARED_RAW_ANGLES.lock(|r| r.borrow()[sel.min(3)]);
                 LutMetadataSnapshot {
-                    flags: lut.flags_byte(),
-                    len: lut.len,
-                    staged_index: st.staged_index,
-                    staged_raw: st.staged_raw,
-                    staged_mech: st.staged_mech,
-                    staged_dirty: dirty,
-                    raw_angle: st.raw_angles[sel.min(3)],
+                    raw_angle,
+                    ..LutMetadataSnapshot::default()
                 }
-            })
+            }
         }
         fn read_ro_register(
             &self,
@@ -760,31 +862,53 @@ pub fn build_multibus_map_into(
     );
     let _ = register_sensor_map_hook(multibus_map, sensor_map_hook);
 
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_REBOOT_APP, &[0]);
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_I2C_PROXY_CMD, &[0]);
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_I2C_PROXY_STATUS, &[0]);
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_I2C_PROXY_ADDR, &[0]);
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_I2C_PROXY_LEN, &[0]);
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_I2C_PROXY_REG, &[0]);
-    let _ = multibus_map.set(barefoc_multibus::profile::REG_I2C_PROXY_DATA, &[0u8; 8]);
     let ext_hooks = barefoc_multibus::hooks::ExtendedProfileHooks {
         cmd_scan_sensors: cmd_scan_sensors_hook,
         sensor_proxy_cmd: sensor_proxy_cmd_hook,
+        #[cfg(feature = "sensor-lut")]
         sensor_lut_ctrl: sensor_lut_ctrl_hook,
+        #[cfg(not(feature = "sensor-lut"))]
+        sensor_lut_ctrl: noop_ext_hook,
+        #[cfg(feature = "sensor-lut")]
         sensor_lut_index: sensor_lut_index_hook,
+        #[cfg(not(feature = "sensor-lut"))]
+        sensor_lut_index: noop_ext_hook,
+        #[cfg(feature = "sensor-lut")]
         sensor_lut_raw: sensor_lut_raw_hook,
+        #[cfg(not(feature = "sensor-lut"))]
+        sensor_lut_raw: noop_ext_hook,
+        #[cfg(feature = "sensor-lut")]
         sensor_lut_mech: sensor_lut_mech_hook,
+        #[cfg(not(feature = "sensor-lut"))]
+        sensor_lut_mech: noop_ext_hook,
         reboot_app: reboot_app_hook,
+        #[cfg(feature = "i2c-proxy")]
         i2c_proxy_cmd: i2c_proxy_cmd_hook,
+        #[cfg(not(feature = "i2c-proxy"))]
+        i2c_proxy_cmd: noop_ext_hook,
+        #[cfg(feature = "i2c-proxy")]
         i2c_proxy_addr: i2c_proxy_addr_hook,
+        #[cfg(not(feature = "i2c-proxy"))]
+        i2c_proxy_addr: noop_ext_hook,
+        #[cfg(feature = "i2c-proxy")]
         i2c_proxy_len: i2c_proxy_len_hook,
+        #[cfg(not(feature = "i2c-proxy"))]
+        i2c_proxy_len: noop_ext_hook,
+        #[cfg(feature = "i2c-proxy")]
         i2c_proxy_reg: i2c_proxy_reg_hook,
+        #[cfg(not(feature = "i2c-proxy"))]
+        i2c_proxy_reg: noop_ext_hook,
+        #[cfg(feature = "i2c-proxy")]
         i2c_proxy_data: i2c_proxy_data_hook,
+        #[cfg(not(feature = "i2c-proxy"))]
+        i2c_proxy_data: noop_ext_hook,
         sensor_slot_config: sensor_slot_config_hook,
         sensor_angle_planes: sensor_angle_planes_hook,
         name_write: name_write_hook,
+        set_zero_cmd: set_zero_cmd_hook,
     };
     barefoc_multibus::hooks::register_extended_profile_hooks(multibus_map, &ext_hooks);
+    #[cfg(feature = "sensor-lut")]
     SHARED_SENSOR_LUTS.lock(|s| {
         SHARED_CONTROL_TABLE.lock(|ct| {
             barefoc_multibus::hooks::seed_extended_profile_registers(
@@ -793,6 +917,15 @@ pub fn build_multibus_map_into(
                 &ct.borrow(),
             );
         });
+    });
+    #[cfg(not(feature = "sensor-lut"))]
+    SHARED_CONTROL_TABLE.lock(|ct| {
+        let empty = barefoc_multibus::SensorLutStaging::new();
+        barefoc_multibus::hooks::seed_extended_profile_registers(
+            multibus_map,
+            &empty,
+            &ct.borrow(),
+        );
     });
 }
 
@@ -946,7 +1079,7 @@ fn finish_i2c_target_in_store(
         target_node_id,
         server,
     )
-    .expect("I2C Target binding failed");
+    .unwrap();
     target.enable_bootloader(barefoc_stm32::bootloader::default_target());
     target.set_write_frame_hook(Some(bootloader_write_hook));
 

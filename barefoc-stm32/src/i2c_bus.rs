@@ -24,6 +24,12 @@ pub struct I2cTimingFields {
 
 /// Compute STM32 I2C v2 `TIMINGR` fields for a given peripheral kernel clock (`i2cclk_hz`)
 /// and target bus clock (`target_hz`).
+///
+/// Selects the smallest `PRESC` (`0..=15`) that both keeps `SCLL`/`SCLH` within `0..=255`
+/// and gives `SCLDEL`/`SDADEL` enough range to satisfy I2C mode setup/hold minimums
+/// (`100 kHz` Standard Mode: `t_scldel >= 1250 ns`, `t_sdadel >= 300 ns`;
+/// `400 kHz` Fast Mode: `t_scldel >= 400 ns`, `t_sdadel >= 150 ns`;
+/// `>400 kHz` Fast Mode Plus: `t_scldel >= 170 ns`, `t_sdadel >= 50 ns`).
 pub fn compute_timingr_fields(
     i2cclk_hz: u32,
     target_hz: u32,
@@ -35,28 +41,53 @@ pub fn compute_timingr_fields(
     if ratio < 4 {
         return Err(BusConfigError::UnsupportedFrequency);
     }
-    let presc = ratio.saturating_sub(1) / 512;
-    let presc_reg = core::cmp::min(presc, 15) as u8;
-    let presc_val = (presc_reg as u32) + 1;
-    let half = (ratio / presc_val).saturating_sub(2) / 2;
-    let sclh = core::cmp::min(half, 255) as u8;
-    let scll = sclh;
-    let sdadel = core::cmp::min(
-        core::cmp::max((i2cclk_hz / 2_000_000 / presc_val) as u8, 2),
-        15,
-    );
-    let scldel = core::cmp::min(
-        core::cmp::max((i2cclk_hz / 500_000 / presc_val).saturating_sub(1) as u8, 4),
-        15,
-    );
 
-    Ok(I2cTimingFields {
-        presc: presc_reg,
-        scll,
-        sclh,
-        sdadel,
-        scldel,
-    })
+    // Convert ns bounds to clock cycles using pure u32 math (avoid pulling in u64 div in flash).
+    let (t_scldel_min_ns, t_sdadel_min_ns): (u32, u32) = if target_hz <= 100_000 {
+        (1250, 300)
+    } else if target_hz <= 400_000 {
+        (400, 150)
+    } else {
+        (170, 50)
+    };
+
+    // Scale clock to MHz (rounded up) so clk_mhz * ns fits comfortably in u32.
+    let clk_mhz = (i2cclk_hz + 999_999) / 1_000_000;
+    let scldel_clk_ns = clk_mhz.saturating_mul(t_scldel_min_ns);
+    let sdadel_clk_ns = clk_mhz.saturating_mul(t_sdadel_min_ns);
+
+    let build_for_presc = |presc_reg: u8| -> I2cTimingFields {
+        let presc_val = (presc_reg as u32) + 1;
+        let denom = presc_val.saturating_mul(1_000);
+        let half = (ratio / presc_val).saturating_sub(2) / 2;
+        let sclh = core::cmp::min(half, 255) as u8;
+        let scll = sclh;
+        let scldel_cycles = (scldel_clk_ns + denom - 1) / denom;
+        let sdadel_cycles = (sdadel_clk_ns + denom - 1) / denom;
+        I2cTimingFields {
+            presc: presc_reg,
+            scll,
+            sclh,
+            sdadel: core::cmp::min(sdadel_cycles, 15) as u8,
+            scldel: core::cmp::min(scldel_cycles.saturating_sub(1), 15) as u8,
+        }
+    };
+
+    for presc_reg in 0u8..=15 {
+        let presc_val = (presc_reg as u32) + 1;
+        let half = (ratio / presc_val).saturating_sub(2) / 2;
+        if half > 255 {
+            continue;
+        }
+        let denom = presc_val.saturating_mul(1_000);
+        let scldel_cycles = (scldel_clk_ns + denom - 1) / denom;
+        let sdadel_cycles = (sdadel_clk_ns + denom - 1) / denom;
+        if scldel_cycles.saturating_sub(1) <= 15 && sdadel_cycles <= 15 {
+            return Ok(build_for_presc(presc_reg));
+        }
+    }
+
+    Ok(build_for_presc(15))
 }
 
 /// Runtime I2C bus controller for STM32 I2C v2 peripherals (`STM32H5`, `STM32G4`).
@@ -114,11 +145,14 @@ impl Stm32I2cBusControl {
         scl_port.moder().modify(|w| w.set_moder(scl_pin, Moder::Output));
         sda_port.moder().modify(|w| w.set_moder(sda_pin, Moder::Output));
         let wait = || {
-            for _ in 0..400u32 {
+            for _ in 0..2500u32 {
                 core::hint::spin_loop();
             }
         };
-        for _ in 0..9u8 {
+        for _ in 0..18u8 {
+            if sda_port.idr().read().idr(sda_pin) == embassy_stm32::pac::gpio::vals::Idr::High {
+                break;
+            }
             scl_port.bsrr().write(|w| w.set_br(scl_pin, true));
             wait();
             scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
@@ -210,14 +244,46 @@ mod tests {
     #[test]
     fn compute_timingr_fields_accepts_400k_and_1m_at_64mhz() {
         let f400 = compute_timingr_fields(64_000_000, 400_000).unwrap();
-        assert_eq!(f400.presc, 0);
-        assert_eq!(f400.sclh, 79);
-        assert_eq!(f400.scll, 79);
+        let actual_400 = 64_000_000u64
+            / (((f400.presc as u64) + 1) * ((f400.sclh as u64) + 1 + (f400.scll as u64) + 1));
+        assert!((390_000..=410_000).contains(&actual_400));
+        let t_scldel_400_ns = ((f400.scldel as u64) + 1) * ((f400.presc as u64) + 1) * 1000 / 64;
+        assert!(t_scldel_400_ns >= 400, "t_scldel={t_scldel_400_ns}ns");
 
         let f1m = compute_timingr_fields(64_000_000, 1_000_000).unwrap();
-        assert_eq!(f1m.presc, 0);
-        assert_eq!(f1m.sclh, 31);
-        assert_eq!(f1m.scll, 31);
+        let actual_1m = 64_000_000u64
+            / (((f1m.presc as u64) + 1) * ((f1m.sclh as u64) + 1 + (f1m.scll as u64) + 1));
+        assert!((950_000..=1_050_000).contains(&actual_1m));
+        let t_scldel_1m_ns = ((f1m.scldel as u64) + 1) * ((f1m.presc as u64) + 1) * 1000 / 64;
+        assert!(t_scldel_1m_ns >= 170, "t_scldel={t_scldel_1m_ns}ns");
+    }
+
+    #[test]
+    fn compute_timingr_fields_meets_100khz_setup_and_hold_bounds() {
+        for &(clk, min_scldel_ns) in &[
+            (64_000_000u32, 1250u64),
+            (125_000_000u32, 1250u64),
+            // At 250 MHz, hardware max presc=15 (16) gives 16*16/250e6 = 1024 ns max.
+            (250_000_000u32, 1000u64),
+        ] {
+            let f = compute_timingr_fields(clk, 100_000).unwrap();
+            let p = (f.presc as u64) + 1;
+            let t_scldel_ns = ((f.scldel as u64) + 1) * p * 1_000_000_000 / (clk as u64);
+            let t_sdadel_ns = (f.sdadel as u64) * p * 1_000_000_000 / (clk as u64);
+            let actual_hz = (clk as u64) / (p * ((f.sclh as u64) + 1 + (f.scll as u64) + 1));
+            assert!(
+                t_scldel_ns >= min_scldel_ns,
+                "clk={clk}: t_scldel={t_scldel_ns}ns < {min_scldel_ns}ns"
+            );
+            assert!(
+                t_sdadel_ns >= 300,
+                "clk={clk}: t_sdadel={t_sdadel_ns}ns < 300ns"
+            );
+            assert!(
+                (95_000..=105_000).contains(&actual_hz),
+                "clk={clk}: actual_hz={actual_hz}"
+            );
+        }
     }
 
     #[test]

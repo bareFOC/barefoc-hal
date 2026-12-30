@@ -151,6 +151,7 @@ macro_rules! stm32_define_dc_only_runner {
                 s.motors[ib].target = 0.0;
             });
         }
+        #[cfg(feature = "freedrive")]
         fn on_freedrive_started(&mut self, ia: usize, ib: usize, center: [f32; 2]) {
             SHARED_DC.lock(|dc| {
                 let mut s = dc.borrow_mut();
@@ -250,10 +251,11 @@ macro_rules! stm32_define_dc_only_runner {
         let mut boot_table = ControlTable::new();
         let mut boot_kin = KinematicsFlashConfig::default();
         let mut boot_luts = [SensorLut1D::<16>::disabled(); 4];
-        if storage
-            .load_config_v2_with_luts(&mut boot_table, &mut boot_kin, &mut boot_luts)
-            .is_err()
-        {
+        #[cfg(feature = "sensor-lut")]
+        let load_res = storage.load_config_v2_with_luts(&mut boot_table, &mut boot_kin, &mut boot_luts);
+        #[cfg(not(feature = "sensor-lut"))]
+        let load_res = storage.load_config_v2(&mut boot_table, &mut boot_kin);
+        if load_res.is_err() {
             boot_table.set_error_flag(error_flags::FLASH_CORRUPT);
         }
 
@@ -462,7 +464,6 @@ macro_rules! stm32_define_dc_only_runner {
             bus_hz,
         );
         let _ = i2c1_bus.recover_bus();
-        let _ = i2c1_bus.set_bus_frequency_hz(bus_hz);
         SHARED_DC.lock(|dc| {
             dc.borrow_mut().motors[0].sensor_bus_freq_hz = bus_hz;
         });
@@ -500,7 +501,7 @@ macro_rules! stm32_define_dc_only_runner {
                 for attempt in 0..max_attempts {
                     if attempt > 0 {
                         let _ = i2c1_bus.recover_bus();
-                        embassy_time::block_for(Duration::from_millis(5));
+                        embassy_time::block_for(Duration::from_millis(20));
                     }
                     let sensor = DcSensor::build_from_control_table(
                         slot_idx,
@@ -579,8 +580,8 @@ macro_rules! stm32_define_dc_only_runner {
             };
             has_sensor |= mot_has_sensor;
 
-            let drv = drivers_opt[i].take().expect("DcChannelDriver");
-            let cs = current_senses[i].take().expect("DcCurrentSense");
+            let drv = drivers_opt[i].take().unwrap();
+            let cs = current_senses[i].take().unwrap();
 
             let mut mot = DCMotor::new(&CLOCK);
             mot.link_driver(drv);
@@ -925,8 +926,50 @@ macro_rules! stm32_define_dc_only_runner {
                 BOOT_GUARD_CLEARED.store(true, Ordering::Relaxed);
             }
 
-            #[cfg(any(bus_i3c, bus_i2c))]
+            #[cfg(all(any(bus_i3c, bus_i2c), feature = "sensor-lut"))]
             let _ = comms::apply_pending_sensor_lut_cmd(&mut sensor_luts);
+
+            #[cfg(any(bus_i3c, bus_i2c))]
+            if let Some((idx, mode)) = comms::take_pending_set_zero() {
+                if idx < N_MOTORS {
+                    let lin_ang = sensor_luts[idx.min(3)].apply(motors[idx].shaft_angle());
+                    let updated = SHARED_DC.lock(|dc| {
+                        let mut s = dc.borrow_mut();
+                        let m = &mut s.motors[idx];
+                        let out = match mode {
+                            barefoc_core::kinematics::SetZeroMode::Manual => {
+                                barefoc_core::kinematics::apply_manual_zero(
+                                    m.zero_offset,
+                                    lin_ang,
+                                    m.min_position_limit,
+                                    m.max_position_limit,
+                                )
+                            }
+                            barefoc_core::kinematics::SetZeroMode::Midpoint => {
+                                barefoc_core::kinematics::apply_midpoint_zero(
+                                    m.zero_offset,
+                                    m.min_position_limit,
+                                    m.max_position_limit,
+                                )
+                            }
+                            barefoc_core::kinematics::SetZeroMode::None => return false,
+                        };
+                        if let Ok(z) = out {
+                            let delta = m.zero_offset - z.zero_offset;
+                            m.zero_offset = z.zero_offset;
+                            m.min_position_limit = z.min_position_limit;
+                            m.max_position_limit = z.max_position_limit;
+                            m.target += delta;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if updated {
+                        RW_SYNC_NEEDED.store(true, Ordering::Release);
+                    }
+                }
+            }
 
             let table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
             if table_coupling != last_table_coupling {
@@ -1705,7 +1748,7 @@ macro_rules! stm32_define_dc_only_runner {
                     }
                 }
 
-        #[cfg(not(has_sensor_dma))]
+        #[cfg(all(not(has_sensor_dma), feature = "i2c-proxy"))]
                 if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
                     let any_armed = motors.iter().any(|m| m.enabled != 0);
                     let req = SHARED_DC.lock(|dc| dc.borrow().sensor_proxy);
@@ -1723,7 +1766,7 @@ macro_rules! stm32_define_dc_only_runner {
                     crate::runners::board::SENSOR_PROXY_RESULT_DIRTY.store(true, Ordering::Release);
                 }
 
-        #[cfg(has_sensor_dma)]
+        #[cfg(all(has_sensor_dma, feature = "i2c-proxy"))]
                 if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
                     let status = barefoc_core::sensors::discovery::resolve_sensor_proxy_dma_status(
                         motors.iter().any(|m| m.enabled != 0),
@@ -1759,10 +1802,16 @@ macro_rules! stm32_define_dc_only_runner {
                     table.set_node_id(ACTIVE_NODE_ID.load(Ordering::Relaxed));
                     GLOBAL_STORAGE.lock(|gs| {
                         if let Some(ref mut st) = *gs.borrow_mut() {
+                            #[cfg(feature = "sensor-lut")]
                             let _ = st.save_config_v2_with_luts(
                                 &table,
                                 &KinematicsFlashConfig::from_config(kin_snap),
                                 &sensor_luts,
+                            );
+                            #[cfg(not(feature = "sensor-lut"))]
+                            let _ = st.save_config_v2(
+                                &table,
+                                &KinematicsFlashConfig::from_config(kin_snap),
                             );
                         }
                     });
@@ -1981,7 +2030,7 @@ macro_rules! stm32_define_dc_only_runner {
 
         let (active_node_id, initial_motors, boot_luts) =
             load_boot_config(p.FLASH, dynamic_node_id, mailbox_valid);
-        #[cfg(any(bus_i3c, bus_i2c))]
+        #[cfg(all(any(bus_i3c, bus_i2c), feature = "sensor-lut"))]
         comms::set_boot_sensor_luts(boot_luts);
 
         #[cfg(bus_i3c)]
@@ -2047,7 +2096,7 @@ macro_rules! stm32_define_dc_only_runner {
             interrupt::TIM6.set_priority(Priority::P3);
             let target_executor = comms::I2C_TARGET_EXECUTOR.start(interrupt::TIM6);
             target_executor
-                .spawn(comms::i2c_target_task().expect("Failed to create i2c target task token"));
+                .spawn(comms::i2c_target_task().unwrap());
         }
         #[cfg(bus_uart_multibus)]
         {

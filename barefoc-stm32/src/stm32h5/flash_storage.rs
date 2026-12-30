@@ -508,55 +508,11 @@ impl<B: FlashBackend> H5FlashStorage<B> {
         table: &ControlTable,
         kin: &KinematicsFlashConfig,
     ) -> Result<(), FlashStorageError> {
-        let target_slot = match self.active_slot {
-            Some(0) => 1,
-            _ => 0,
-        };
-
-        let target_offset = Self::slot_offset(target_slot);
-        let mut payload = [0u8; PAYLOAD_V2_SIZE];
-        payload[..EEPROM_AREA_SIZE].copy_from_slice(table.eeprom_bytes());
-        let mut kin_bytes = kin.to_bytes();
-        kin_bytes[280..284].copy_from_slice(&table.min_position_limit().to_le_bytes());
-        kin_bytes[284..288].copy_from_slice(&table.max_position_limit().to_le_bytes());
-        payload[EEPROM_AREA_SIZE..PAYLOAD_V2_SIZE].copy_from_slice(&kin_bytes);
-        let crc = crc32_ieee(&payload);
-
-        let header = SectorHeader {
-            magic: FLASH_MAGIC,
-            version: FLASH_SCHEMA_VERSION,
-            payload_len: PAYLOAD_V2_SIZE as u16,
-            seq: self.next_seq,
-            crc32: crc,
-        };
-
-        let mut record = [0u8; RECORD_SIZE];
-        record[0..HEADER_SIZE].copy_from_slice(&header.to_bytes());
-        record[HEADER_SIZE..RECORD_SIZE].copy_from_slice(&payload);
-
-        self.backend
-            .erase(target_offset, target_offset + SECTOR_SIZE)
-            .map_err(|_| FlashStorageError::EraseError)?;
-
-        self.backend
-            .write(target_offset, &record)
-            .map_err(|_| FlashStorageError::WriteError)?;
-
-        let mut readback = [0u8; RECORD_SIZE];
-        self.backend
-            .read(target_offset, &mut readback)
-            .map_err(|_| FlashStorageError::ReadError)?;
-
-        if readback != record {
-            return Err(FlashStorageError::VerifyError);
-        }
-
-        self.active_slot = Some(target_slot);
-        self.next_seq = self.next_seq.wrapping_add(1);
-        Ok(())
+        self.save_config_v2_inner(table, kin, None)
     }
 
     /// Encode all 4 per-motor [`SensorLut1D<16>`] entries into a 16-byte-aligned `SLUT` block.
+    #[cfg(feature = "sensor-lut")]
     pub fn encode_sensor_luts(
         luts: &[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT],
     ) -> [u8; LUT_BLOCK_SIZE] {
@@ -575,6 +531,7 @@ impl<B: FlashBackend> H5FlashStorage<B> {
     }
 
     /// Decode a 4-motor `SLUT` block. Returns `None` on bad magic, version, length, or CRC32.
+    #[cfg(feature = "sensor-lut")]
     pub fn decode_sensor_luts(
         block: &[u8],
     ) -> Option<[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT]> {
@@ -612,6 +569,7 @@ impl<B: FlashBackend> H5FlashStorage<B> {
     /// Legacy records whose `LUT_BLOCK_OFFSET` region is still erased (`0xFF`) or lacks a
     /// valid `SLUT` header/CRC default cleanly to `[SensorLut1D::disabled(); 4]` without
     /// setting `FLASH_CORRUPT`.
+    #[cfg(feature = "sensor-lut")]
     pub fn load_config_v2_with_luts(
         &mut self,
         table: &mut ControlTable,
@@ -634,11 +592,22 @@ impl<B: FlashBackend> H5FlashStorage<B> {
 
     /// Save `ControlTable`, `KinematicsFlashConfig`, and per-motor `SensorLut1D<16>` array
     /// atomically into the inactive ping-pong sector.
+    #[cfg(feature = "sensor-lut")]
     pub fn save_config_v2_with_luts(
         &mut self,
         table: &ControlTable,
         kin: &KinematicsFlashConfig,
         luts: &[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT],
+    ) -> Result<(), FlashStorageError> {
+        self.save_config_v2_inner(table, kin, Some(luts))
+    }
+
+    #[inline(never)]
+    fn save_config_v2_inner(
+        &mut self,
+        table: &ControlTable,
+        kin: &KinematicsFlashConfig,
+        luts: Option<&[SensorLut1D<SENSOR_LUT_KNOTS>; SENSOR_LUT_COUNT]>,
     ) -> Result<(), FlashStorageError> {
         let target_slot = match self.active_slot {
             Some(0) => 1,
@@ -666,19 +635,12 @@ impl<B: FlashBackend> H5FlashStorage<B> {
         record[0..HEADER_SIZE].copy_from_slice(&header.to_bytes());
         record[HEADER_SIZE..RECORD_SIZE].copy_from_slice(&payload);
 
-        let lut_block = Self::encode_sensor_luts(luts);
-        let lut_offset = target_offset + LUT_BLOCK_OFFSET;
-
         self.backend
             .erase(target_offset, target_offset + SECTOR_SIZE)
             .map_err(|_| FlashStorageError::EraseError)?;
 
         self.backend
             .write(target_offset, &record)
-            .map_err(|_| FlashStorageError::WriteError)?;
-
-        self.backend
-            .write(lut_offset, &lut_block)
             .map_err(|_| FlashStorageError::WriteError)?;
 
         let mut readback = [0u8; RECORD_SIZE];
@@ -690,14 +652,23 @@ impl<B: FlashBackend> H5FlashStorage<B> {
             return Err(FlashStorageError::VerifyError);
         }
 
-        let mut lut_readback = [0u8; LUT_BLOCK_SIZE];
-        self.backend
-            .read(lut_offset, &mut lut_readback)
-            .map_err(|_| FlashStorageError::ReadError)?;
-
-        if lut_readback != lut_block {
-            return Err(FlashStorageError::VerifyError);
+        #[cfg(feature = "sensor-lut")]
+        if let Some(luts) = luts {
+            let lut_block = Self::encode_sensor_luts(luts);
+            let lut_offset = target_offset + LUT_BLOCK_OFFSET;
+            self.backend
+                .write(lut_offset, &lut_block)
+                .map_err(|_| FlashStorageError::WriteError)?;
+            let mut lut_readback = [0u8; LUT_BLOCK_SIZE];
+            self.backend
+                .read(lut_offset, &mut lut_readback)
+                .map_err(|_| FlashStorageError::ReadError)?;
+            if lut_readback != lut_block {
+                return Err(FlashStorageError::VerifyError);
+            }
         }
+        #[cfg(not(feature = "sensor-lut"))]
+        let _ = luts;
 
         self.active_slot = Some(target_slot);
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -1029,6 +1000,7 @@ mod tests {
         assert_eq!(decoded.to_bytes(), bytes);
     }
 
+    #[cfg(feature = "sensor-lut")]
     #[test]
     fn test_sensor_luts_round_trip_and_legacy_erased() {
         let mock = MockFlashBackend::<0x20000>::new();

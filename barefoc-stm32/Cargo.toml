@@ -43,7 +43,9 @@ embassy-usb = { version = "0.6", optional = true }
 embassy-futures = { version = "0.1", optional = true }
 
 [features]
-default = []
+default = ["sensor-lut"]
+# 1D sensor LUT NVM load/save (`SLUT` block in flash_storage) and MultiBus hooks.
+sensor-lut = []
 embassy-stm32 = ["dep:embassy-stm32"]
 # Exposes the STM32 bus-target adapters (`bus_target_i2c` / `bus_target_spi`)
 # on top of the `barefoc-multibus` register-pointer server core.
