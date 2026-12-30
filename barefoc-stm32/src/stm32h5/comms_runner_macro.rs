@@ -666,11 +666,16 @@ fn with_i3c2_target<R>(f: impl FnOnce(&mut TargetType) -> R) -> R {
 }
 
 fn apply_shared_dc_latch(sel: u8, motors: [SharedServoState; N_MOTORS]) {
+    let pending_sync = RW_SYNC_NEEDED.load(Ordering::Acquire);
     SHARED_DC.lock(|s| {
         let mut s = s.borrow_mut();
         s.selected_motor = sel;
-        for i in 0..N_MOTORS {
-            s.motors[i].copy_rw_from(&motors[i].0);
+        // Do not clobber fresh motor_task RW updates (calib start/complete,
+        // discovered limits, disarm) with a stale mirror before sync drains.
+        if !pending_sync {
+            for i in 0..N_MOTORS {
+                s.motors[i].copy_rw_from(&motors[i].0);
+            }
         }
     });
 }

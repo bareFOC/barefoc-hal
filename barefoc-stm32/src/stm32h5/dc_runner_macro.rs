@@ -817,7 +817,12 @@ macro_rules! stm32_define_dc_only_runner {
                     let mut dc = dc.borrow_mut();
                     dc.motors[idx].calib_cmd = 0;
                     dc.motors[idx].enabled = true;
-                    dc.motors[idx].controller_mode = MotionControlType::velocity as u8;
+                    dc.motors[idx].controller_mode = if cfg!(has_dc) {
+                        MotionControlType::torque as u8
+                    } else {
+                        MotionControlType::velocity as u8
+                    };
+                    dc.calib_2d_progress = 10;
                 });
             }
             fn on_aborted(&mut self, idx: usize, controller_mode: u8) {
@@ -843,6 +848,7 @@ macro_rules! stm32_define_dc_only_runner {
                     }
                     dc.motors[idx].min_position_limit = min_p;
                     dc.motors[idx].max_position_limit = max_p;
+                    dc.calib_2d_progress = 100;
                 });
                 SHARED_CONTROL_TABLE.lock(|ct| {
                     let mut table = ct.borrow_mut();
@@ -857,6 +863,7 @@ macro_rules! stm32_define_dc_only_runner {
                     if let Some(m) = controller_mode {
                         dc.motors[idx].controller_mode = m;
                     }
+                    dc.calib_2d_progress = 255;
                 });
             }
             fn request_rw_sync(&mut self) {
@@ -1192,10 +1199,14 @@ macro_rules! stm32_define_dc_only_runner {
             for i in 0..N_MOTORS {
                 let s = motor_states[i];
 
-                let has_cs = motors[i]
-                    .current_sense()
-                    .map(|cs| cs.has_current_sense())
-                    .unwrap_or(false);
+                // Unipolar DRV8411A IPROPI current mirrors cannot regulate
+                // negative currents; mirror the 2-DOF DC rule and probe in
+                // symmetric voltage mode with angle-delta stall detection.
+                let has_cs = !cfg!(has_dc)
+                    && motors[i]
+                        .current_sense()
+                        .map(|cs| cs.has_current_sense())
+                        .unwrap_or(false);
                 let mut limit_host = FocLimitCalibHost;
                 barefoc_core::motor::dc::commissioning::handle_1dof_calib_commands(
                     i,
@@ -1550,6 +1561,12 @@ macro_rules! stm32_define_dc_only_runner {
                         &CLOCK,
                         &mut limit_host,
                     ) {
+                        if calibrators[i].is_discovering_limits() {
+                            let p = calibrators[i].progress;
+                            SHARED_DC.lock(|dc| {
+                                dc.borrow_mut().calib_2d_progress = p;
+                            });
+                        }
                         any_1dof_calib = true;
                     }
                 }
