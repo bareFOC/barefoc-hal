@@ -1405,6 +1405,9 @@ macro_rules! stm32_define_dc_only_runner {
                     },
                 );
                 mot.voltage_limit = safety_out.effective_voltage_limit;
+                if let Some(drv) = mot.driver_mut() {
+                    drv.params_mut().voltage_limit = safety_out.effective_voltage_limit;
+                }
                 mot.current_limit = safety_out.effective_current_limit;
                 if let Some(pid_limit) = safety_out.current_pid_limit {
                     mot.PID_current_q.set_limit(pid_limit);
