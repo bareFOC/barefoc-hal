@@ -28,6 +28,8 @@ pub mod bootloader;
 pub mod clock;
 pub mod ledc;
 pub mod mcpwm;
+#[cfg(feature = "passthrough")]
+pub mod passthrough;
 pub mod pcnt;
 pub mod uid;
 
@@ -51,6 +53,11 @@ pub use clock::{calc_dt, ms_to_us, us_to_ms, Esp32Clock};
 pub use ledc::{calc_ledc_duty, calc_ledc_hpoint, calc_ledc_max_duty, Esp32LedcDriver};
 pub use mcpwm::{
     calculate_mcpwm_period, deadtime_to_ticks, duty_to_compare, voltage_to_duty, Esp32McpwmDriver,
+};
+#[cfg(feature = "passthrough")]
+pub use passthrough::{
+    DownstreamBusConfig, I2cBusPort, PassthroughBusRouter, PeerTransport, UartBusPort,
+    UdpPeerGuard, WifiPassthroughConfig, WifiPassthroughMode,
 };
 pub use pcnt::{calc_pcnt_angle, Esp32PcntSensor};
 pub use uid::Esp32Uid;

@@ -42,7 +42,8 @@
 #[cfg(feature = "bareboot")]
 use bareboot_helper::BootTarget;
 use bare_commons::multibus_wire::{
-    control as mc, ctrl, EnvelopeEvent, EnvelopeParser, CHANNEL_APP, CHANNEL_CONTROL,
+    control as mc, ctrl, ctrl_dir, EnvelopeEvent, EnvelopeParser, CHANNEL_APP, CHANNEL_CONTROL,
+    CTRL_ALERT_PENDING,
 };
 use barefoc_multibus::transport::{RegServer, TargetTransport};
 use embassy_stm32::pac;
@@ -144,6 +145,17 @@ pub fn uart_multibus_strobe(payload: &[u8]) -> bool {
             && payload[0] == 0x01
             && payload[1] == 0x23
             && payload[2] == bareboot_helper::I2C_CMD_ENTER_BOOTLOADER)
+}
+
+/// Apply the piggybacked [`CTRL_ALERT_PENDING`] flag to an outgoing CTRL byte.
+///
+/// Only node -> host frames (`DIR == 1`) carry the alert bit.
+pub const fn apply_alert_flag(ctrl_byte: u8, alert: bool) -> u8 {
+    if ctrl_dir(ctrl_byte) && alert {
+        ctrl_byte | CTRL_ALERT_PENDING
+    } else {
+        ctrl_byte
+    }
 }
 
 /// Drive modes re-declared locally to avoid a `bareboot-framing` dependency
@@ -275,6 +287,96 @@ fn set_tx_pin_mode(port: char, pin: u8, af: u8, mode: UpMode) {
     }
 }
 
+/// Physical wiring topology for [`Stm32UartMultibusTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireMode {
+    /// Two-wire split multi-drop (`uart-multibus`): separate RX and TX pins,
+    /// TX switched `RxIdle` / `TxOpenDrain` / `TxPushPull`.
+    SplitTwoWire,
+    /// Single-wire half-duplex using STM32 `USART_CR3.HDSEL = 1`: only
+    /// `tx_port`/`tx_pin` (from `data_pin`) is configured; RX pin stays free.
+    SingleWireHdsel,
+    /// Single-wire half-duplex with external TX/RX tie: both pins configured,
+    /// `RE` muted and `RDR` flushed after `TC` to suppress local echo.
+    SingleWireTied,
+    /// RS-485 half-duplex (`rs485`): TX stays AF push-pull; `de` owns direction.
+    Rs485,
+}
+
+impl WireMode {
+    fn echo_suppress(self) -> bool {
+        matches!(self, Self::SingleWireHdsel | Self::SingleWireTied)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IRQ-driven USART1 RX ring buffer (prevents ORE at 115,200–1,000,000 baud)
+// ---------------------------------------------------------------------------
+
+const RX_RING_CAP: usize = 512;
+static mut RX_RING_BUF: [u8; RX_RING_CAP] = [0u8; RX_RING_CAP];
+static RX_RING_HEAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static RX_RING_TAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[inline(always)]
+fn rx_ring_push(byte: u8) {
+    use core::sync::atomic::Ordering;
+    let head = RX_RING_HEAD.load(Ordering::Relaxed);
+    let next = (head + 1) & (RX_RING_CAP - 1);
+    if next != RX_RING_TAIL.load(Ordering::Acquire) {
+        // SAFETY: single producer (USART1 ISR); consumer only reads slots strictly before HEAD.
+        unsafe {
+            let base = core::ptr::addr_of_mut!(RX_RING_BUF) as *mut u8;
+            core::ptr::write_volatile(base.add(head), byte);
+        }
+        RX_RING_HEAD.store(next, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+fn rx_ring_pop() -> Option<u8> {
+    use core::sync::atomic::Ordering;
+    let tail = RX_RING_TAIL.load(Ordering::Relaxed);
+    if tail == RX_RING_HEAD.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: single consumer (uart_multibus_task); producer never overwrites slot at TAIL.
+    let byte = unsafe {
+        let base = core::ptr::addr_of!(RX_RING_BUF) as *const u8;
+        core::ptr::read_volatile(base.add(tail))
+    };
+    RX_RING_TAIL.store((tail + 1) & (RX_RING_CAP - 1), Ordering::Release);
+    Some(byte)
+}
+
+#[inline(always)]
+fn rx_ring_clear() {
+    use core::sync::atomic::Ordering;
+    let head = RX_RING_HEAD.load(Ordering::Acquire);
+    RX_RING_TAIL.store(head, Ordering::Release);
+}
+
+/// Drain `USART1` RX FIFO into the lock-free ring buffer and clear line errors.
+/// Call from the `#[interrupt] unsafe fn USART1()` handler.
+pub fn service_usart1_rx_isr() {
+    let usart = pac::USART1;
+    let mut spins = 0u32;
+    loop {
+        let isr = usart.isr().read();
+        let errs = isr.0 & 0x0F;
+        if errs != 0 {
+            usart.icr().write(|w| w.0 = errs);
+        }
+        if isr.rxne() && spins < 32 {
+            let b = (usart.rdr().read().dr() & 0xFF) as u8;
+            rx_ring_push(b);
+            spins += 1;
+        } else {
+            break;
+        }
+    }
+}
+
 /// Pin/direction configuration for [`Stm32UartMultibusTarget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UartMultibusPins {
@@ -285,11 +387,13 @@ pub struct UartMultibusPins {
     pub af: u8,
     /// Optional RS-485 `DE` (`/RE`-tied) pin: `(port, pin, active_low)`.
     pub de: Option<(char, u8, bool)>,
+    /// Physical UART topology (split, HDSEL single-wire, tied single-wire, RS-485).
+    pub wire_mode: WireMode,
 }
 
 impl Default for UartMultibusPins {
     fn default() -> Self {
-        // H5 multibus profile: PB6 = UP/TX, PB7 = DOWN/RX. G4 RS-485 default:
+        // H5 multibus profile: PB6 = TX, PB7 = RX. G4 RS-485 default:
         // PA9 = TX, PA10 = RX.
         #[cfg(feature = "_stm32h5")]
         let (tx_port, tx_pin, rx_port, rx_pin) = ('B', 6, 'B', 7);
@@ -302,6 +406,7 @@ impl Default for UartMultibusPins {
             rx_pin,
             af: 7,
             de: None,
+            wire_mode: WireMode::SplitTwoWire,
         }
     }
 }
@@ -322,6 +427,7 @@ pub struct Stm32UartMultibusTarget<C, const CAP: usize, const MAX_ENTRIES: usize
     pending_ms: u32,
     revert_ms: Option<u32>,
     last_persist_request: Option<u8>,
+    alert_pending: bool,
     write_hook: Option<WriteFrameHook>,
     pins: UartMultibusPins,
     #[cfg(feature = "bareboot")]
@@ -353,36 +459,61 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
         let brr = (pclk2_hz / baud.max(1200)).max(16);
 
         enable_gpio_clock(pins.tx_port);
-        enable_gpio_clock(pins.rx_port);
+        if pins.wire_mode != WireMode::SingleWireHdsel {
+            enable_gpio_clock(pins.rx_port);
+        }
         if let Some((port, _, _)) = pins.de {
             enable_gpio_clock(port);
         }
         pac::RCC.apb2enr().modify(|w| w.set_usart1en(true));
         cortex_m::asm::dsb();
 
-        configure_af_pin(pins.rx_port, pins.rx_pin, pins.af);
-        if let Some((port, pin, active_low)) = pins.de {
-            // RS-485: TX stays AF push-pull; DE owns bus direction.
-            configure_af_pin(pins.tx_port, pins.tx_pin, pins.af);
-            configure_output_pin(port, pin, active_low);
-        } else {
-            // Split two-wire: UP/TX starts floating in the receive state.
-            set_tx_pin_mode(pins.tx_port, pins.tx_pin, pins.af, UpMode::RxIdle);
+        match pins.wire_mode {
+            WireMode::SingleWireHdsel => {
+                // Only data_pin (tx_port/tx_pin) is configured; RX pin stays free.
+                // Single-wire HDSEL: keep pin on USART AF open-drain so RX
+                // stays connected while idle-HIGH releases the bus (Hi-Z).
+                set_tx_pin_mode(pins.tx_port, pins.tx_pin, pins.af, UpMode::TxOpenDrain);
+            }
+            WireMode::SplitTwoWire | WireMode::SingleWireTied => {
+                configure_af_pin(pins.rx_port, pins.rx_pin, pins.af);
+                // Single-wire HDSEL: keep pin on USART AF open-drain so RX
+                // stays connected while idle-HIGH releases the bus (Hi-Z).
+                set_tx_pin_mode(pins.tx_port, pins.tx_pin, pins.af, UpMode::TxOpenDrain);
+            }
+            WireMode::Rs485 => {
+                configure_af_pin(pins.rx_port, pins.rx_pin, pins.af);
+                configure_af_pin(pins.tx_port, pins.tx_pin, pins.af);
+                if let Some((port, pin, active_low)) = pins.de {
+                    configure_output_pin(port, pin, active_low);
+                }
+            }
         }
 
         let usart = pac::USART1;
         usart.cr1().write(|w| w.0 = 0);
         usart.cr2().write(|w| w.0 = 0);
-        usart.cr3().write(|w| w.0 = 0);
+        usart.cr3().write(|w| {
+            w.0 = 0;
+            if pins.wire_mode == WireMode::SingleWireHdsel {
+                w.set_hdsel(true);
+            }
+        });
         usart.brr().write(|w| w.set_brr(brr as u16));
         usart.icr().write(|w| w.0 = 0xFFFF_FFFF);
         usart.cr1().write(|w| {
             w.set_ue(true);
             w.set_re(true);
             w.set_te(true);
+            w.set_rxneie(true);
             #[cfg(feature = "_stm32h5")]
             w.set_fifoen(true);
         });
+        rx_ring_clear();
+        // SAFETY: NVIC unmask of USART1 after ring buffer & peripheral init.
+        unsafe {
+            cortex_m::peripheral::NVIC::unmask(embassy_stm32::pac::Interrupt::USART1);
+        }
 
         Self {
             server,
@@ -395,6 +526,7 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
             pending_ms: 0,
             revert_ms: None,
             last_persist_request: None,
+            alert_pending: false,
             write_hook: None,
             pins,
             #[cfg(feature = "bareboot")]
@@ -458,6 +590,16 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
         self.last_persist_request.take()
     }
 
+    /// Set whether outgoing node -> host reply envelopes advertise `CTRL_ALERT_PENDING`.
+    pub fn set_alert_pending(&mut self, alert: bool) {
+        self.alert_pending = alert;
+    }
+
+    /// Current piggybacked alert-pending state advertised on node -> host replies.
+    pub fn alert_pending(&self) -> bool {
+        self.alert_pending
+    }
+
     pub fn set_write_frame_hook(&mut self, hook: Option<WriteFrameHook>) {
         self.write_hook = hook;
     }
@@ -487,6 +629,9 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
     }
 
     fn hw_try_read_byte(&mut self) -> Option<u8> {
+        if let Some(b) = rx_ring_pop() {
+            return Some(b);
+        }
         let usart = pac::USART1;
         let isr = usart.isr().read();
         let errs = isr.0 & 0x0F;
@@ -531,19 +676,51 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
         }
     }
 
+    fn hw_set_rx_enabled(&mut self, enable: bool) {
+        pac::USART1.cr1().modify(|w| w.set_re(enable));
+    }
+
+    fn hw_flush_rx(&mut self) {
+        let usart = pac::USART1;
+        let mut spins = 0u32;
+        while usart.isr().read().rxne() && spins < 64 {
+            let _ = usart.rdr().read().dr();
+            spins += 1;
+        }
+        rx_ring_clear();
+    }
+
+    fn hw_clear_rx_errors(&mut self) {
+        let usart = pac::USART1;
+        let errs = usart.isr().read().0 & 0x0F;
+        if errs != 0 {
+            usart.icr().write(|w| w.0 = errs);
+        }
+    }
+
     fn set_tx_mode(&mut self, mode: UpMode) {
         // On an RS-485 port the TX pin stays in AF push-pull and DE owns the
-        // bus direction; only the split two-wire profile switches pin modes.
-        if self.pins.de.is_none() {
-            set_tx_pin_mode(self.pins.tx_port, self.pins.tx_pin, self.pins.af, mode);
+        // bus direction; split and single-wire profiles switch pin modes.
+        if self.pins.wire_mode != WireMode::Rs485 && self.pins.de.is_none() {
+            let hw_mode = if self.pins.wire_mode == WireMode::SingleWireHdsel && mode == UpMode::RxIdle {
+                UpMode::TxOpenDrain
+            } else {
+                mode
+            };
+            set_tx_pin_mode(self.pins.tx_port, self.pins.tx_pin, self.pins.af, hw_mode);
         }
     }
 
     fn send_envelope(&mut self, addr: u8, ctrl_byte: u8, payload: &[u8], mode: UpMode) {
+        let ctrl_byte = apply_alert_flag(ctrl_byte, self.alert_pending);
         let mut frame = [0u8; bare_commons::multibus_wire::MAX_ENVELOPE_FRAME_BYTES];
         let Ok(n) = bare_commons::multibus_wire::encode_envelope(addr, ctrl_byte, payload, &mut frame) else {
             return;
         };
+        let suppress = self.pins.wire_mode.echo_suppress();
+        if suppress {
+            self.hw_set_rx_enabled(false);
+        }
         self.de_write(true);
         self.set_tx_mode(mode);
         for &b in &frame[..n] {
@@ -552,6 +729,11 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
         self.hw_wait_tx_complete();
         self.set_tx_mode(UpMode::RxIdle);
         self.de_write(false);
+        if suppress {
+            self.hw_flush_rx();
+            self.hw_clear_rx_errors();
+            self.hw_set_rx_enabled(true);
+        }
     }
 
     fn handle_control(&mut self, frame_addr: u8, payload: &[u8]) -> bool {
@@ -628,7 +810,7 @@ impl<C, const CAP: usize, const MAX_ENTRIES: usize> Stm32UartMultibusTarget<C, C
                 let Some(baud) = mc::parse_set_baud(payload) else {
                     return false;
                 };
-                if baud == 0 || baud > bare_commons::multibus_wire::MAX_BAUD {
+                if !bare_commons::multibus_wire::is_valid_baud(baud) {
                     return false;
                 }
                 if frame_addr != bare_commons::multibus_wire::ADDR_BROADCAST {
@@ -849,5 +1031,13 @@ mod tests {
         assert!(!uart_multibus_strobe(&[0x63, 0x01]));
         assert!(!uart_multibus_strobe(&[0xF0, 0x00]));
         assert!(!uart_multibus_strobe(&[]));
+    }
+
+    #[test]
+    fn apply_alert_flag_only_sets_on_node_to_host() {
+        assert_eq!(apply_alert_flag(ctrl(CHANNEL_APP, true), false), 0x21);
+        assert_eq!(apply_alert_flag(ctrl(CHANNEL_APP, true), true), 0x25);
+        assert_eq!(apply_alert_flag(ctrl(CHANNEL_APP, false), true), 0x20);
+        assert_eq!(apply_alert_flag(ctrl(CHANNEL_CONTROL, true), true), 0x05);
     }
 }

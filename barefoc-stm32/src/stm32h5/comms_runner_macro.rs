@@ -611,25 +611,37 @@ fn sync_telemetry_uart_multibus() {
         let s = s.borrow();
         (s.selected_motor, s.motors)
     });
+    let alert_pending = SHARED_CONTROL_TABLE.lock(|ct| {
+        let t = ct.borrow();
+        t.hardware_error_status() != 0 || t.imu_events() != 0
+    });
     let rw_dirty = RW_SYNC_NEEDED.swap(false, Ordering::AcqRel);
     with_uart_multibus_target(|target| {
+        target.set_alert_pending(alert_pending);
         let map = target.server_mut().map_mut();
         let _ = map.handler().set_selected(selected);
         for i in 0..N_MOTORS {
-            map.handler().motors[i] = motors[i];
+            map.handler().motors[i].0 = motors[i];
         }
         if rw_dirty || map.handler().rw_dirty {
-            sync_rw_from_bridge_multi(map);
+            barefoc_multibus::profile::sync_rw_from_bridge_multi(map);
         }
     });
 }
 
-/// Poll the RS-485 target continuously (no interrupts), ticking the parser
-/// and baud watchdog once per millisecond.
+#[cfg(bus_uart_multibus)]
+#[interrupt]
+unsafe fn USART1() {
+    barefoc_stm32::bus_target_uart_multibus::service_usart1_rx_isr();
+}
+
+/// Service the UART Multibus target continuously using the IRQ-driven RX ring
+/// buffer, ticking the parser and baud watchdog on wall-clock milliseconds.
 #[cfg(bus_uart_multibus)]
 #[embassy_executor::task]
 pub async fn uart_multibus_task() {
-    let mut tick: u32 = 0;
+    let mut last_ms: u32 = embassy_time::Instant::now().as_millis() as u32;
+    let mut sync_ms: u32 = 0;
     loop {
         let outcome = with_uart_multibus_target(|target| target.service_once());
         match outcome {
@@ -638,12 +650,21 @@ pub async fn uart_multibus_task() {
             | MultibusServiceOutcome::RegisterWrite { .. }
             | MultibusServiceOutcome::RegisterRead { .. } => record_host_bus_activity(),
         }
-        tick = tick.wrapping_add(1);
-        if tick % 10 == 0 {
-            with_uart_multibus_target(|target| target.tick_1ms());
-        }
-        if tick % 100 == 0 {
-            sync_telemetry_uart_multibus();
+        let now_ms = embassy_time::Instant::now().as_millis() as u32;
+        let mut dt = now_ms.wrapping_sub(last_ms);
+        if dt > 0 {
+            if dt > 10 {
+                dt = 10;
+            }
+            last_ms = now_ms;
+            for _ in 0..dt {
+                with_uart_multibus_target(|target| target.tick_1ms());
+            }
+            sync_ms = sync_ms.wrapping_add(dt);
+            if sync_ms >= 10 {
+                sync_ms = 0;
+                sync_telemetry_uart_multibus();
+            }
         }
         Timer::after_micros(100).await;
     }
