@@ -417,6 +417,17 @@ fn sensor_slot_config_hook<const N: usize, B: RegisterBridge>(
         bytes.first(),
         barefoc_multibus::hooks::sensor_slot_control_table_offset(offset),
     ) {
+        if let Some(slot) = barefoc_multibus::hooks::sensor_slot_bus_addr_index(offset) {
+            let is_i2c = SHARED_CONTROL_TABLE.lock(|ct| {
+                let ty = ct.borrow().sensor_type(slot) as u8;
+                // TMAG5273 (2) and AS5600 (3) are I2C sensors; guard against
+                // reserved addresses like a stray `0x02` overwriting a live slot.
+                ty == 2 || ty == 3
+            });
+            if is_i2c && !barefoc_multibus::hooks::is_valid_i2c_sensor_addr(val) {
+                return HookResult::Applied;
+            }
+        }
         SHARED_CONTROL_TABLE.lock(|ct| ct.borrow_mut().write_u8(reg, val));
     }
     HookResult::Applied
