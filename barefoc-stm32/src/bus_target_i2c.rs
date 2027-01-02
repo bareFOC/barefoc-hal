@@ -566,7 +566,7 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                         self.tx_sent += 1;
                         regs.txdr().write(|w| w.set_txdata(b));
                     }
-                    None if self.tx_active => {
+                    None if self.tx_active && self.tx_sent >= self.tx_requested => {
                         regs.txdr().write(|w| w.set_txdata(0xFF));
                     }
                     None => {
@@ -695,9 +695,14 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
             Ok(()) => {
                 // In NOSTRETCH mode, preload TXDR immediately after a register-
                 // pointer write (<= 2 bytes) so the following READ transaction
-                // has byte 0 already in TXDR before SLA+R arrives.
+                // has byte 0 already in TXDR before SLA+R arrives. For payload
+                // writes (> 2 bytes), invalidate any speculative prefill taken
+                // at byte 2 so a following repeated-START read cannot serve
+                // stale pre-write bytes.
                 if bytes <= 2 {
                     let _ = self.prefill_read::<R>();
+                } else if self.tx_active || self.tx_fresh {
+                    self.clear_tx_staging::<R>();
                 }
                 Ok(ServiceOutcome::WritePhase { bytes })
             }
@@ -925,23 +930,31 @@ impl<'d, C, const CAP: usize, const MAX_ENTRIES: usize> Stm32I2cTarget<'d, C, CA
                 return Err(Error::Bus(i2c::Error::Bus));
             }
             let read_dir = isr.dir() == pac::i2c::vals::Dir::Read;
-            Self::clear_isr_flag::<R>(1 << 3);
             if read_dir && (self.phase == PumpPhase::WriteInFlight || self.rx_head != self.rx_tail) {
                 // Repeated START terminates a write phase (pointer latch).
-                // If `speculative_prefill_from_rx2` already staged TXDR + tx_ring
-                // for this 2-byte pointer, consume the RX ring and keep the
-                // preloaded TXDR untouched (never flush/re-prefill mid-ADDR!).
+                // Prepare/keep TXDR preloaded BEFORE clearing ADDRCF so
+                // NOSTRETCH mode does not clock out an underrun 0xFF while the
+                // write frame is applied.
                 self.phase = PumpPhase::Idle;
                 if self.tx_fresh && self.rx_buffered() == 2 {
                     self.tx_fresh = false;
                     let bytes = self.drain_rx_to_write_buf();
+                    Self::clear_isr_flag::<R>(1 << 3);
                     return Ok(ServiceOutcome::WritePhase { bytes });
                 }
                 let write_outcome = self.apply_rx_frame::<R>()?;
-                let _ = self.prefill_read::<R>()?;
+                if !self.tx_fresh {
+                    // Only prefill when `process_write_buf` did not already
+                    // prefill (e.g. write frames longer than 2 bytes). Calling
+                    // `prefill_read` twice would advance the auto-increment
+                    // pointer past the target register and flush TXDR mid-read.
+                    let _ = self.prefill_read::<R>()?;
+                }
                 self.tx_fresh = false;
+                Self::clear_isr_flag::<R>(1 << 3);
                 return Ok(write_outcome);
             }
+            Self::clear_isr_flag::<R>(1 << 3);
             if read_dir && self.tx_active {
                 if self.tx_fresh {
                     self.tx_fresh = false;

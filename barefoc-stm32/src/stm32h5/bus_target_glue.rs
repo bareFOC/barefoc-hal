@@ -231,6 +231,7 @@ pub fn service_i2c2_deferred_write<
             }
         }
     }
+    target.speculative_prefill_from_rx2::<R>();
     platform::arm_i2c2_irqs();
 }
 

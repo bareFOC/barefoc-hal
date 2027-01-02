@@ -408,6 +408,52 @@ fn sensor_angle_planes_hook<const N: usize, B: RegisterBridge>(
     HookResult::Applied
 }
 
+static SENSOR_MAG_RANGE_DIRTY_MASK: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// Atomically drain the bitmask of sensor slots whose TMAG5273 magnetic range was updated via MultiBus.
+pub fn take_mag_range_dirty_mask() -> u8 {
+    SENSOR_MAG_RANGE_DIRTY_MASK.swap(0, Ordering::AcqRel)
+}
+
+fn sensor_mag_ranges_hook<const N: usize, B: RegisterBridge>(
+    _ctx: &mut MultiMotorState<N, B>,
+    offset: u16,
+    bytes: &[u8],
+) -> HookResult {
+    let dirty = SHARED_CONTROL_TABLE.lock(|ct| {
+        barefoc_multibus::hooks::apply_mag_ranges_write(offset, bytes, &mut ct.borrow_mut())
+    });
+    if dirty != 0 {
+        SENSOR_MAG_RANGE_DIRTY_MASK.fetch_or(dirty, Ordering::Release);
+    }
+    HookResult::Applied
+}
+
+fn disable_modes_hook<const N: usize, B: RegisterBridge>(
+    _ctx: &mut MultiMotorState<N, B>,
+    offset: u16,
+    bytes: &[u8],
+) -> HookResult {
+    let dirty = SHARED_CONTROL_TABLE.lock(|ct| {
+        barefoc_multibus::hooks::apply_disable_modes_write(offset, bytes, &mut ct.borrow_mut())
+    });
+    if dirty != 0 {
+        let start_slot = offset.saturating_sub(barefoc_multibus::profile::REG_DISABLE_MODES) as usize;
+        SHARED_DC.lock(|dc| {
+            let mut dc = dc.borrow_mut();
+            for i in 0..bytes.len() {
+                let slot = start_slot + i;
+                if slot < N_MOTORS {
+                    let mode = if bytes[i] == 1 { 1 } else { 0 };
+                    dc.motors[slot].disable_mode = mode;
+                }
+            }
+        });
+    }
+    HookResult::Applied
+}
+
 fn sensor_slot_config_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     offset: u16,
@@ -512,18 +558,18 @@ unsafe fn I3C2_ER() {
 }
 
 #[cfg(bus_i3c)]
-pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 1008, 228>;
+pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 1024, 228>;
 #[cfg(bus_i3c)]
 pub static mut TARGET_STORE: core::mem::MaybeUninit<TargetType> = core::mem::MaybeUninit::uninit();
 
 #[cfg(bus_i2c)]
-pub type I2cTargetType = Stm32I2cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 1008, 228>;
+pub type I2cTargetType = Stm32I2cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 1024, 228>;
 #[cfg(bus_i2c)]
 static mut I2C_TARGET_STORE: core::mem::MaybeUninit<I2cTargetType> = core::mem::MaybeUninit::uninit();
 
 /// Register map shared by both target adapters; telemetry sync only needs this.
 type TargetMap =
-    barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 1008, 228>;
+    barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 1024, 228>;
 
 // ---------------------------------------------------------------------------
 // UART Multibus / RS-485 target (`bus_uart_multibus`)
@@ -531,7 +577,7 @@ type TargetMap =
 
 #[cfg(bus_uart_multibus)]
 pub type UartMultibusTargetType =
-    Stm32UartMultibusTarget<MultiMotorState<N_MOTORS, SharedServoState>, 1008, 228>;
+    Stm32UartMultibusTarget<MultiMotorState<N_MOTORS, SharedServoState>, 1024, 228>;
 
 #[cfg(bus_uart_multibus)]
 static mut UART_MULTIBUS_TARGET_STORE: core::mem::MaybeUninit<UartMultibusTargetType> =
@@ -832,6 +878,16 @@ fn sync_telemetry_into_target_chunked() {
                 &SharedServoState(self.dc_motors[0]),
             )
         }
+        fn sensor_fault_causes(&self) -> [u8; 4] {
+            let mut out = [0u8; 4];
+            for (dst, m) in out.iter_mut().zip(self.dc_motors.iter()) {
+                *dst = m.sensor_fault_cause;
+            }
+            out
+        }
+        fn i2c1_diag(&self) -> [u8; 4] {
+            barefoc_stm32::stm32h5::platform::read_i2c1_diag()
+        }
     }
 
     let (dc_motors, dc_coupling, dc_smap) = SHARED_DC.lock(|s| {
@@ -847,9 +903,9 @@ fn sync_telemetry_into_target_chunked() {
         dc_coupling,
         dc_smap,
     };
-    sync_telemetry_all_chunked(&mut host, |is_ro, f| {
+    sync_telemetry_all_chunked(&mut host, |_is_ro, f| {
         with_i2c2_map(|target| {
-            if !is_ro || !target.match_pending::<embassy_stm32::peripherals::I2C2>() {
+            if !target.match_pending::<embassy_stm32::peripherals::I2C2>() {
                 f(target.server_mut().map_mut());
             }
         });
@@ -862,7 +918,7 @@ fn sync_telemetry_into_target_chunked() {
 /// pool and corrupted its claim state during cold boot.
 #[inline(never)]
 pub fn build_multibus_map_into(
-    multibus_map: &mut barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 1008, 228>,
+    multibus_map: &mut barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 1024, 228>,
     initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
 ) {
     let bridge_motors: [SharedServoState; N_MOTORS] =
@@ -941,6 +997,8 @@ pub fn build_multibus_map_into(
         i2c_proxy_data: noop_ext_hook,
         sensor_slot_config: sensor_slot_config_hook,
         sensor_angle_planes: sensor_angle_planes_hook,
+        sensor_mag_ranges: sensor_mag_ranges_hook,
+        disable_modes: disable_modes_hook,
         name_write: name_write_hook,
         set_zero_cmd: set_zero_cmd_hook,
     };
@@ -971,7 +1029,7 @@ pub fn build_multibus_map_into(
 #[cfg(bus_i3c)]
 pub fn build_multibus_map(
     initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
-) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 1008, 228> {
+) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 1024, 228> {
     let bridge_motors: [SharedServoState; N_MOTORS] =
         core::array::from_fn(|i| SharedServoState(initial_motors[i]));
     let mut map = barefoc_multibus::table::RegMap::new(MultiMotorState::new(bridge_motors));
@@ -1130,6 +1188,17 @@ fn finish_i2c_target_in_store(
 #[cfg(bus_i2c)]
 static WRITE_FRAME_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Set while P1 (`TIM7`) or P3 (`i2c_target_task`) holds mutable access to
+/// `I2C_TARGET_STORE`'s `RegMap`. While set, P0 (`I2C2_EV`/`I2C2_ER`) still
+/// runs `pump_isr` immediately (zero-latency `RXDR`/`TXDR` movement) and defers
+/// protocol/map events to `TIM7` without ever masking P0.
+#[cfg(bus_i2c)]
+static I2C2_MAP_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Set by P0 when a protocol/error flag arrived while [`I2C2_MAP_BUSY`] was set.
+#[cfg(bus_i2c)]
+static I2C2_SERVICE_DEFERRED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Service I2C2 event/error activity from hardware ISR context (`I2C2_EV`/`I2C2_ER`).
 #[cfg(bus_i2c)]
@@ -1140,6 +1209,18 @@ unsafe fn service_i2c2_isr() {
     }
     // SAFETY: initialized in `init_i2c_target` before interrupts are enabled.
     let target = unsafe { &mut *(&raw mut I2C_TARGET_STORE).cast::<I2cTargetType>() };
+    if I2C2_MAP_BUSY.load(Ordering::Acquire) {
+        // `pump_isr` only touches the RX/TX rings and I2C2 data registers (never
+        // `RegMap` or write/read staging buffers), so keep pumping bytes at P0
+        // with sub-microsecond latency even while P1/P3 updates the map.
+        target.pump_isr::<embassy_stm32::peripherals::I2C2>();
+        if barefoc_stm32::stm32h5::platform::i2c2_protocol_event_pending() {
+            barefoc_stm32::stm32h5::platform::mask_i2c2_protocol_irqs();
+            I2C2_SERVICE_DEFERRED.store(true, Ordering::Release);
+            cortex_m::peripheral::NVIC::pend(embassy_stm32::pac::Interrupt::TIM7);
+        }
+        return;
+    }
     barefoc_stm32::stm32h5::bus_target_glue::service_i2c2_target_isr::<
         embassy_stm32::peripherals::I2C2,
         _,
@@ -1157,7 +1238,9 @@ unsafe fn TIM7() {
     if !I2C_TARGET_READY.load(Ordering::Acquire) {
         return;
     }
-    if WRITE_FRAME_PENDING.swap(false, Ordering::AcqRel) {
+    let write_pending = WRITE_FRAME_PENDING.swap(false, Ordering::AcqRel);
+    let service_deferred = I2C2_SERVICE_DEFERRED.swap(false, Ordering::AcqRel);
+    if write_pending || service_deferred {
         let (sel, motors) = with_i2c2_map(|target| {
             barefoc_stm32::stm32h5::bus_target_glue::service_i2c2_deferred_write::<
                 embassy_stm32::peripherals::I2C2,
@@ -1186,9 +1269,21 @@ unsafe fn I2C2_ER() {
 
 #[cfg(bus_i2c)]
 fn with_i2c2_map<R>(f: impl FnOnce(&mut I2cTargetType) -> R) -> R {
-    cortex_m::interrupt::free(|_| {
+    // Mask P1+ (`TIM7`/`TIM6`) via `BASEPRI=0x10` while leaving P0
+    // (`I2C2_EV`/`I2C2_ER`) completely unmasked so `NOSTRETCH` TXDR/RXDR
+    // pumping never stalls during `sync_rw_block` or deferred write hooks.
+    barefoc_stm32::stm32h5::platform::with_basepri_floor(0x10, || {
+        I2C2_MAP_BUSY.store(true, Ordering::Release);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: `BASEPRI=0x10` excludes `TIM7`/`TIM6`, and `I2C2_MAP_BUSY`
+        // restricts P0 `I2C2_EV`/`I2C2_ER` strictly to `pump_isr` (disjoint
+        // ring/TXDR/RXDR fields; `prefill_read`/`clear_tx_staging` still guard
+        // ring-pointer swaps with `interrupt::free`).
         let target = unsafe { &mut *(&raw mut I2C_TARGET_STORE).cast::<I2cTargetType>() };
-        f(target)
+        let out = f(target);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        I2C2_MAP_BUSY.store(false, Ordering::Release);
+        out
     })
 }
 
@@ -1221,7 +1316,8 @@ pub async fn i2c_target_task() {
         if let Some(healthy) = health_override {
             I3C2_BUS_HEALTHY.store(healthy, Ordering::Relaxed);
         }
-        // Telemetry sync runs under `interrupt::free` (throttled to 10 ms).
+        // Telemetry sync runs under `BASEPRI=0x10` (throttled to 10 ms), leaving
+        // P0 `I2C2_EV`/`I2C2_ER` unmasked for `NOSTRETCH` byte pumping.
         if do_sync {
             sync_telemetry_into_target_chunked();
         }

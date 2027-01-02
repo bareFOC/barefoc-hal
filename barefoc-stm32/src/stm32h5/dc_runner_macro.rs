@@ -48,7 +48,7 @@ macro_rules! stm32_define_dc_only_runner {
     use barefoc_core::sensors::lut::SensorLut1D;
     use barefoc_core::traits::adc::AdcPin;
     use barefoc_core::traits::current_sense::CurrentSense;
-    use barefoc_core::traits::driver::DCDriver;
+    use barefoc_core::traits::driver::{DCDriver, DisableMode};
     use barefoc_core::traits::sensor::{
         Direction, Sensor, SensorBusControl, SensorConfig, SensorRuntimeConfig, SensorStatus,
     };
@@ -463,7 +463,15 @@ macro_rules! stm32_define_dc_only_runner {
             crate::bsp::SYSTEM_CLOCK_HZ,
             bus_hz,
         );
+        #[cfg(feature = "stm32h5")]
+        let mut i2c1_bus = i2c1_bus.with_pins(
+            crate::bsp::embassy_bsp::SENSOR_BUS_SCL_PORT,
+            crate::bsp::embassy_bsp::SENSOR_BUS_SCL_PIN,
+            crate::bsp::embassy_bsp::SENSOR_BUS_SDA_PORT,
+            crate::bsp::embassy_bsp::SENSOR_BUS_SDA_PIN,
+        );
         let _ = i2c1_bus.recover_bus();
+        embassy_time::block_for(Duration::from_millis(5));
         SHARED_DC.lock(|dc| {
             dc.borrow_mut().motors[0].sensor_bus_freq_hz = bus_hz;
         });
@@ -613,7 +621,8 @@ macro_rules! stm32_define_dc_only_runner {
             let _ = mot.init();
             let ang = mot.shaft_angle();
             mot.target = ang;
-            mot.disable();
+            let boot_disable_mode = DisableMode::from_u8(initial_motors[i].disable_mode);
+            mot.disable_with_mode(boot_disable_mode);
             // SAFETY: motors_ptr element i is written exactly once here.
             unsafe {
                 core::ptr::write(motors_ptr.cast::<DCMotorType>().add(i), mot);
@@ -770,6 +779,11 @@ macro_rules! stm32_define_dc_only_runner {
                 offset_2: m0.sensor_offset_2,
             }
         });
+        let mut fault_disarmed: [bool; N_MOTORS] = [false; N_MOTORS];
+        let mut applied_disable_mode: [Option<DisableMode>; N_MOTORS] = SHARED_DC.lock(|s| {
+            let s = s.borrow();
+            core::array::from_fn(|i| Some(DisableMode::from_u8(s.motors[i].disable_mode)))
+        });
 
         let mut last_kin: KinematicsConfig<MAX_FLASH_LUT_POINTS> =
             SHARED_DC.lock(|s| s.borrow().kin);
@@ -913,7 +927,7 @@ macro_rules! stm32_define_dc_only_runner {
             {
                 for i in 0..N_MOTORS {
                     if let Some(sensor) = motors[i].sensor_mut() {
-                        let _ = crate::runners::sensor::read_sensor_async(
+                        let sample = crate::runners::sensor::read_sensor_async(
                             sensor,
                             &mut i2c1_bus,
                             &CLOCK,
@@ -921,6 +935,17 @@ macro_rules! stm32_define_dc_only_runner {
                             &mut sensor_errors[i],
                         )
                         .await;
+                        if let Some(err) = sample.error {
+                            let kind = match err {
+                                barefoc_core::traits::sensor::SensorError::Timeout => 1,
+                                barefoc_core::traits::sensor::SensorError::Bus => 2,
+                                barefoc_core::traits::sensor::SensorError::Invalid => 3,
+                            };
+                            barefoc_stm32::stm32h5::platform::record_i2c1_error(i as u8, kind);
+                        }
+                        if sample.recovered {
+                            barefoc_stm32::stm32h5::platform::record_i2c1_recover();
+                        }
                     }
                 }
             }
@@ -1072,6 +1097,22 @@ macro_rules! stm32_define_dc_only_runner {
                     }
                 }
             }
+            let mag_range_dirty = crate::runners::comms::take_mag_range_dirty_mask();
+            if mag_range_dirty != 0 {
+                for m_idx in 0..N_MOTORS {
+                    let s_slot = sensor_map.get(m_idx).copied().unwrap_or(m_idx as u8) as usize;
+                    if s_slot < 4 && (mag_range_dirty & (1u8 << s_slot)) != 0 {
+                        let mag_range = SHARED_CONTROL_TABLE
+                            .lock(|ct| ct.borrow().sensor_mag_range(s_slot));
+                        if let Some(sensor) = motors[m_idx].sensor_mut() {
+                            #[cfg(has_sensor_dma)]
+                            let _ = sensor.set_mag_range_async(mag_range).await;
+                            #[cfg(not(has_sensor_dma))]
+                            let _ = sensor.set_mag_range(mag_range);
+                        }
+                    }
+                }
+            }
 
             // Runtime sensor hot-rebind: when all motors are disarmed and any
             // slot type, bus address, or motor->sensor mapping changes, rebuild
@@ -1097,6 +1138,7 @@ macro_rules! stm32_define_dc_only_runner {
                 && !motors.iter().any(|m| m.enabled != 0)
             {
                 let _ = i2c1_bus.recover_bus();
+                barefoc_stm32::stm32h5::platform::record_i2c1_recover();
                 let table = SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow());
                 for i in 0..N_MOTORS {
                     if !cur_sensor_snap.motor_needs_rebind(&last_sensor_snap, i) {
@@ -1240,16 +1282,22 @@ macro_rules! stm32_define_dc_only_runner {
 
                 let s = motor_states[i];
                 let mot = &mut motors[i];
+                let desired_disable_mode = DisableMode::from_u8(s.disable_mode);
                 if s.enabled && mot.enabled == 0 {
                     supervisors[i].clear_faults();
-                    SHARED_CONTROL_TABLE.lock(|ct| {
-                        let mut table = ct.borrow_mut();
-                        let cur = table.hardware_error_status();
-                        table.set_hardware_error_status(cur & error_flags::FLASH_CORRUPT);
-                    });
+                    fault_disarmed[i] = false;
+                    applied_disable_mode[i] = None;
                     mot.enable();
                 } else if !s.enabled && mot.enabled != 0 {
-                    mot.disable();
+                    mot.disable_with_mode(desired_disable_mode);
+                    applied_disable_mode[i] = Some(desired_disable_mode);
+                } else if !s.enabled
+                    && mot.enabled == 0
+                    && !fault_disarmed[i]
+                    && applied_disable_mode[i] != Some(desired_disable_mode)
+                {
+                    mot.disable_with_mode(desired_disable_mode);
+                    applied_disable_mode[i] = Some(desired_disable_mode);
                 }
 
                 mot.velocity_limit = s.velocity_limit;
@@ -1267,6 +1315,7 @@ macro_rules! stm32_define_dc_only_runner {
                     mot.sensor_direction = desired_dir;
                     mot.PID_velocity.reset();
                     mot.P_angle.reset();
+                    supervisors[i].reset_angle_tracking();
                 }
 
                 if let Ok(mode) = MotionControlType::try_from(s.controller_mode) {
@@ -1302,17 +1351,23 @@ macro_rules! stm32_define_dc_only_runner {
 
                 if has_sensor {
                     if let Some(sensor) = mot.sensor() {
-                        // Rate-limited to ~1/s per slot (1 ms loop, 1024 ticks),
-                        // staggered by slot index: persistent read errors, or an
-                        // exact-zero field (brownout config loss / standby:
-                        // reads succeed, conversions stopped).
+                        // Rate-limited fast recovery (every 32 ticks / ~32 ms on a 1 kHz
+                        // loop, staggered by slot index) once consecutive read errors
+                        // reach SENSOR_FAST_RECOVER_THRESHOLD (5), so a wedged shared I2C1
+                        // bus clears before hitting SENSOR_ERR_DEBOUNCE = 50 ms.
+                        // Keep `has_live_mag = false` so healthy sensors never get torn
+                        // down on a cached/transient 0.0 mag sample.
+                        let has_live_mag = false;
                         if barefoc_core::common::sensor_recovery::should_recover_sensor_slot(
                             sensor.consecutive_errors(),
                             mag_xyz[i][3],
+                            has_live_mag,
                             loop_count,
                             i,
                         ) {
                             let _ = i2c1_bus.recover_bus();
+                            barefoc_stm32::stm32h5::platform::record_i2c1_recover();
+                            embassy_time::Timer::after(Duration::from_millis(2)).await;
                             // Rewrite cached TMAG configuration: a brownout
                             // POR resets device registers while the driver
                             // cache desyncs (reads then succeed with zero
@@ -1320,22 +1375,39 @@ macro_rules! stm32_define_dc_only_runner {
                             #[cfg(has_sensor_dma)]
                             {
                                 let slot = sensor_map.get(i).copied().unwrap_or(i as u8) as usize;
-                                let angle_plane = if slot < 4 {
-                                    SHARED_CONTROL_TABLE
-                                        .lock(|ct| ct.borrow().sensor_angle_plane(slot))
+                                let (angle_plane, mag_range) = if slot < 4 {
+                                    SHARED_CONTROL_TABLE.lock(|ct| {
+                                        let t = ct.borrow();
+                                        (t.sensor_angle_plane(slot), t.sensor_mag_range(slot))
+                                    })
                                 } else {
-                                    0
+                                    (0, 0x03)
                                 };
                                 if let Some(sensor) = mot.sensor_mut() {
-                                    let _ =
-                                        sensor.recover_async(last_sensor_cfg, angle_plane).await;
+                                    let _ = embassy_time::with_timeout(
+                                        embassy_time::Duration::from_millis(20),
+                                        sensor.recover_async(
+                                            last_sensor_cfg,
+                                            angle_plane,
+                                            mag_range,
+                                        ),
+                                    )
+                                    .await;
                                 }
                             }
                             #[cfg(not(has_sensor_dma))]
                             {
+                                let slot = sensor_map.get(i).copied().unwrap_or(i as u8) as usize;
+                                let mag_range = if slot < 4 {
+                                    SHARED_CONTROL_TABLE
+                                        .lock(|ct| ct.borrow().sensor_mag_range(slot))
+                                } else {
+                                    0x03
+                                };
                                 if let Some(sensor) = mot.sensor_mut() {
                                     let _ = sensor.recover();
                                     let _ = sensor.apply_sensor_config(last_sensor_cfg);
+                                    let _ = sensor.set_mag_range(mag_range);
                                 }
                             }
                         }
@@ -1417,12 +1489,11 @@ macro_rules! stm32_define_dc_only_runner {
 
                 if safety_out.disarm && mot.enabled != 0 {
                     mot.disable();
+                    fault_disarmed[i] = true;
+                    applied_disable_mode[i] = Some(DisableMode::Coast);
                     SHARED_DC.lock(|dc| {
                         dc.borrow_mut().motors[i].enabled = false;
                         dc.borrow_mut().motors[i].hardware_error_status = safety_out.fault_flags;
-                    });
-                    SHARED_CONTROL_TABLE.lock(|ct| {
-                        ct.borrow_mut().set_error_flag(safety_out.fault_flags);
                     });
                 }
 
@@ -1430,12 +1501,29 @@ macro_rules! stm32_define_dc_only_runner {
                 assembly.set_sensor_mapping(i, (sensor_map[i] as usize).min(N_SENSORS - 1));
             }
 
+            let mut st_bits = 0u8;
             for i in 0..N_MOTORS {
                 let (angle, vel) = if let Some(s) = motors[i].sensor_mut() {
-                    (s.get_angle(), s.get_velocity())
+                    let av = (s.get_angle(), s.get_velocity());
+                    if i < 3 {
+                        barefoc_stm32::stm32h5::platform::I2C1_DIAG_BYTES[i]
+                            .store(s.consecutive_errors(), Ordering::Relaxed);
+                        let code = match s.status() {
+                            SensorStatus::Ok => 0u8,
+                            SensorStatus::Disconnected => 1u8,
+                            SensorStatus::CrcError => 2u8,
+                            _ => 3u8,
+                        };
+                        st_bits |= (code & 0x03) << (i * 2);
+                    }
+                    av
                 } else {
                     (0.0, 0.0)
                 };
+                if i == 2 || i + 1 == N_MOTORS {
+                    barefoc_stm32::stm32h5::platform::I2C1_DIAG_BYTES[3]
+                        .store(st_bits, Ordering::Relaxed);
+                }
                 if i < N_SENSORS {
                     assembly.set_sensor_state(i, angle, vel);
                 }
@@ -1874,7 +1962,14 @@ macro_rules! stm32_define_dc_only_runner {
                 );
             }
 
-            let ct_err = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().hardware_error_status());
+            let existing_err =
+                SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().hardware_error_status());
+            let agg = barefoc_core::safety::aggregate_hardware_faults(existing_err, &safety_faults);
+            let board_global_err = agg.board_global;
+            let ct_err = agg.control_table;
+            SHARED_CONTROL_TABLE.lock(|ct| {
+                ct.borrow_mut().set_hardware_error_status(ct_err);
+            });
             SHARED_DC.lock(|dc| {
                 let mut dc = dc.borrow_mut();
                 for i in 0..N_MOTORS {
@@ -1883,9 +1978,10 @@ macro_rules! stm32_define_dc_only_runner {
                     dc.motors[i].current_ma = measured_currents[i];
                     dc.motors[i].status = statuses[i];
                     dc.motors[i].sensor_fault_status = statuses[i];
+                    dc.motors[i].sensor_fault_cause = supervisors[i].last_sensor_fault_cause();
                     dc.motors[i].bus_voltage = bus_voltage;
                     dc.motors[i].temperature_c = mcu_temp;
-                    dc.motors[i].hardware_error_status = ct_err | safety_faults[i];
+                    dc.motors[i].hardware_error_status = board_global_err | safety_faults[i];
                     dc.motors[i].mag_x = mag_xyz[i][0];
                     dc.motors[i].mag_y = mag_xyz[i][1];
                     dc.motors[i].mag_z = mag_xyz[i][2];

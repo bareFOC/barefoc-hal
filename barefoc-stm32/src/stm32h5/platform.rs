@@ -75,6 +75,30 @@ pub fn arm_i2c2_irqs() {
     });
 }
 
+/// Mask `I2C2` protocol/error interrupts (`ADDRIE`, `STOPIE`, `ERRIE`) while
+/// leaving the byte-pump interrupts (`RXIE`, `TXIE`) enabled so P0 can keep
+/// servicing `RXDR`/`TXDR` while `TIM7` (P1) waits for `RegMap` ownership.
+#[cfg(feature = "embassy-stm32")]
+#[inline(always)]
+pub fn mask_i2c2_protocol_irqs() {
+    cortex_m::interrupt::free(|_| {
+        pac::I2C2.cr1().modify(|w| {
+            w.set_addrie(false);
+            w.set_stopie(false);
+            w.set_errie(false);
+        });
+    });
+}
+
+/// Return `true` when any `I2C2` protocol or error flag (`ADDR`, `NACKF`,
+/// `STOPF`, `BERR`, `ARLO`, `OVR`, `PECERR`, `TIMEOUT`) is asserted.
+#[cfg(feature = "embassy-stm32")]
+#[inline(always)]
+pub fn i2c2_protocol_event_pending() -> bool {
+    let isr = pac::I2C2.isr().read().0;
+    (isr & 0x1F38) != 0
+}
+
 /// PAC-only `I2C2` recovery: disables `PE`, optionally pulses `RCC.APB1LRSTR.I2C2RST`
 /// while preserving `TIMINGR`/`OAR1`, clears pending flags, re-enables `PE`, and
 /// re-arms protocol/error interrupts.
@@ -179,4 +203,50 @@ pub fn check_and_recover_i2c2_stuck_bus(
         *stuck_ms = 0;
         (false, true)
     }
+}
+
+/// 4-byte `I2C1` runtime error diagnostic counters mirrored to `REG_I2C1_DIAG` (`0x03EC..=0x03EF`):
+/// - `[0]`: wrapping count of non-timeout `I2C1` bus errors (NACK / Bus / Arbitration / Overrun)
+/// - `[1]`: wrapping count of `read_sensor_async` timeout errors
+/// - `[2]`: wrapping count of runtime `i2c1_bus.recover_bus()` calls
+/// - `[3]`: last error tag (`bits [1:0]` = slot `0..=3`, `bits [3:2]` = kind `0=None, 1=Timeout, 2=BusErr, 3=Invalid`)
+pub static I2C1_DIAG_BYTES: [core::sync::atomic::AtomicU8; 4] = [
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+];
+
+/// Record one `I2C1` sensor read error (`kind`: `1=Timeout, 2=BusErr, 3=Invalid`).
+#[inline]
+pub fn record_i2c1_error(slot: u8, kind: u8) {
+    use core::sync::atomic::Ordering;
+    match kind {
+        1 => {
+            I2C1_DIAG_BYTES[1].fetch_add(1, Ordering::Relaxed);
+        }
+        2 => {
+            I2C1_DIAG_BYTES[0].fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    I2C1_DIAG_BYTES[3].store((slot & 0x03) | ((kind & 0x03) << 2), Ordering::Relaxed);
+}
+
+/// Record one runtime `i2c1_bus.recover_bus()` invocation.
+#[inline]
+pub fn record_i2c1_recover() {
+    I2C1_DIAG_BYTES[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Snapshot the 4-byte `I2C1` runtime error diagnostic array.
+#[inline]
+pub fn read_i2c1_diag() -> [u8; 4] {
+    use core::sync::atomic::Ordering;
+    [
+        I2C1_DIAG_BYTES[0].load(Ordering::Relaxed),
+        I2C1_DIAG_BYTES[1].load(Ordering::Relaxed),
+        I2C1_DIAG_BYTES[2].load(Ordering::Relaxed),
+        I2C1_DIAG_BYTES[3].load(Ordering::Relaxed),
+    ]
 }

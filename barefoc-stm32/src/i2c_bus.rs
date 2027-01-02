@@ -90,6 +90,19 @@ pub fn compute_timingr_fields(
     Ok(build_for_presc(15))
 }
 
+/// Optional GPIO SCL/SDA pin descriptors enabling runtime 9-clock stuck-SDA recovery.
+#[cfg(all(
+    feature = "embassy-stm32",
+    any(feature = "_stm32h5", feature = "_stm32g4")
+))]
+#[derive(Clone, Copy)]
+struct I2cBusPins {
+    scl_port: embassy_stm32::pac::gpio::Gpio,
+    scl_pin: usize,
+    sda_port: embassy_stm32::pac::gpio::Gpio,
+    sda_pin: usize,
+}
+
 /// Runtime I2C bus controller for STM32 I2C v2 peripherals (`STM32H5`, `STM32G4`).
 #[cfg(all(
     feature = "embassy-stm32",
@@ -99,6 +112,7 @@ pub struct Stm32I2cBusControl {
     regs: embassy_stm32::pac::i2c::I2c,
     pclk_hz: u32,
     active_hz: u32,
+    pins: Option<I2cBusPins>,
 }
 
 #[cfg(all(
@@ -117,7 +131,27 @@ impl Stm32I2cBusControl {
             regs,
             pclk_hz,
             active_hz: initial_hz,
+            pins: None,
         }
+    }
+
+    /// Attach the GPIO SCL/SDA pin descriptors so [`SensorBusControl::recover_bus`]
+    /// can perform a runtime 9-clock stuck-SDA bit-bang recovery before restoring
+    /// the original alternate-function mode and re-enabling the peripheral.
+    pub const fn with_pins(
+        mut self,
+        scl_port: embassy_stm32::pac::gpio::Gpio,
+        scl_pin: usize,
+        sda_port: embassy_stm32::pac::gpio::Gpio,
+        sda_pin: usize,
+    ) -> Self {
+        self.pins = Some(I2cBusPins {
+            scl_port,
+            scl_pin,
+            sda_port,
+            sda_pin,
+        });
+        self
     }
 
     /// Return the peripheral kernel clock frequency in Hz.
@@ -127,30 +161,46 @@ impl Stm32I2cBusControl {
     }
 
     /// Release a target holding SDA low (e.g. a TMAG5273 interrupted mid-read
-    /// by a soft reset) by clocking 9 open-drain SCL pulses followed by a STOP
-    /// condition before initializing the I2C peripheral.
+    /// by a soft reset or PWM switching glitch) by clocking up to 9 open-drain
+    /// SCL pulses (~5 µs half-periods) followed by a STOP condition.
     pub fn clear_stuck_sda(
         scl_port: embassy_stm32::pac::gpio::Gpio,
         scl_pin: usize,
         sda_port: embassy_stm32::pac::gpio::Gpio,
         sda_pin: usize,
     ) {
-        use embassy_stm32::pac::gpio::vals::{Moder, Ot, Pupdr};
+        Self::clear_stuck_sda_with_delay(scl_port, scl_pin, sda_port, sda_pin, 2500);
+    }
+
+    /// Internal helper: bit-bang up to 9 open-drain SCL clocks until SDA reads high,
+    /// then emit a STOP condition (`SDA` low → `SCL` high → `SDA` high).
+    fn clear_stuck_sda_with_delay(
+        scl_port: embassy_stm32::pac::gpio::Gpio,
+        scl_pin: usize,
+        sda_port: embassy_stm32::pac::gpio::Gpio,
+        sda_pin: usize,
+        half_period_iters: u32,
+    ) {
+        use embassy_stm32::pac::gpio::vals::{Idr, Moder, Ot, Pupdr};
+        // SAFETY: Caller ensures this peripheral is disabled (`PE = 0`) during runtime
+        // recovery or not yet initialized at boot, and owns the configured SCL/SDA pins.
         scl_port.otyper().modify(|w| w.set_ot(scl_pin, Ot::OpenDrain));
         sda_port.otyper().modify(|w| w.set_ot(sda_pin, Ot::OpenDrain));
         scl_port.pupdr().modify(|w| w.set_pupdr(scl_pin, Pupdr::PullUp));
         sda_port.pupdr().modify(|w| w.set_pupdr(sda_pin, Pupdr::PullUp));
+        // Release both lines high (open-drain + pull-up) before switching MODER to Output.
         scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
         sda_port.bsrr().write(|w| w.set_bs(sda_pin, true));
         scl_port.moder().modify(|w| w.set_moder(scl_pin, Moder::Output));
         sda_port.moder().modify(|w| w.set_moder(sda_pin, Moder::Output));
         let wait = || {
-            for _ in 0..2500u32 {
+            for _ in 0..half_period_iters {
                 core::hint::spin_loop();
             }
         };
-        for _ in 0..18u8 {
-            if sda_port.idr().read().idr(sda_pin) == embassy_stm32::pac::gpio::vals::Idr::High {
+        // Up to 9 SCL clock pulses to finish a stalled 8-bit frame + ACK.
+        for _ in 0..9u8 {
+            if sda_port.idr().read().idr(sda_pin) == Idr::High {
                 break;
             }
             scl_port.bsrr().write(|w| w.set_br(scl_pin, true));
@@ -158,6 +208,7 @@ impl Stm32I2cBusControl {
             scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
             wait();
         }
+        // Emit STOP condition: SDA low -> SCL high -> SDA high.
         sda_port.bsrr().write(|w| w.set_br(sda_pin, true));
         wait();
         scl_port.bsrr().write(|w| w.set_bs(scl_pin, true));
@@ -222,6 +273,48 @@ impl SensorBusControl for Stm32I2cBusControl {
     fn recover_bus(&mut self) -> Result<(), BusConfigError> {
         self.regs.cr1().modify(|w| w.set_pe(false));
         while self.regs.cr1().read().pe() {}
+
+        // If SCL/SDA pins were attached via `with_pins`, run the 9-clock stuck-SDA
+        // bit-bang recovery + STOP while PE=0, then restore the original GPIO/AF mode.
+        if let Some(pins) = self.pins {
+            let scl_port = pins.scl_port;
+            let scl_pin = pins.scl_pin;
+            let sda_port = pins.sda_port;
+            let sda_pin = pins.sda_pin;
+
+            let scl_moder = scl_port.moder().read().moder(scl_pin);
+            let sda_moder = sda_port.moder().read().moder(sda_pin);
+            let scl_otyper = scl_port.otyper().read().ot(scl_pin);
+            let sda_otyper = sda_port.otyper().read().ot(sda_pin);
+            let scl_pupdr = scl_port.pupdr().read().pupdr(scl_pin);
+            let sda_pupdr = sda_port.pupdr().read().pupdr(sda_pin);
+            let scl_afr = scl_port.afr(scl_pin / 8).read().afr(scl_pin % 8);
+            let sda_afr = sda_port.afr(sda_pin / 8).read().afr(sda_pin % 8);
+
+            // ~5 µs half-period scaled from peripheral clock (at 250 MHz -> ~625 iterations).
+            let half_period_iters = (self.pclk_hz / 400_000).clamp(160, 2500);
+            Self::clear_stuck_sda_with_delay(
+                scl_port,
+                scl_pin,
+                sda_port,
+                sda_pin,
+                half_period_iters,
+            );
+
+            // Restore original output type, pull, AF, and mode while PE=0.
+            scl_port.otyper().modify(|w| w.set_ot(scl_pin, scl_otyper));
+            sda_port.otyper().modify(|w| w.set_ot(sda_pin, sda_otyper));
+            scl_port.pupdr().modify(|w| w.set_pupdr(scl_pin, scl_pupdr));
+            sda_port.pupdr().modify(|w| w.set_pupdr(sda_pin, sda_pupdr));
+            scl_port
+                .afr(scl_pin / 8)
+                .modify(|w| w.set_afr(scl_pin % 8, scl_afr));
+            sda_port
+                .afr(sda_pin / 8)
+                .modify(|w| w.set_afr(sda_pin % 8, sda_afr));
+            scl_port.moder().modify(|w| w.set_moder(scl_pin, scl_moder));
+            sda_port.moder().modify(|w| w.set_moder(sda_pin, sda_moder));
+        }
 
         // Clear latched bus/arbitration/overrun/stop/nack flags.
         self.regs.icr().write(|w| {
